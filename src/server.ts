@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { listBooks, getBookPage, getBookToc, searchBooks } from "./api.js";
 import { lookupWord } from "./paribhasha.js";
-import { searchKnowledgeBase, formatSearchResults } from "./agentset.js";
+import { searchKnowledgeBase } from "./agentset.js";
 
 import type { McpServer as McpServerType } from "@modelcontextprotocol/sdk/server/mcp.js";
 
@@ -238,14 +238,18 @@ export function createServer(): McpServerType {
     },
     async ({ query, topK, rerank }) => {
       try {
-        const results = await searchKnowledgeBase(query, { topK, rerank });
-        const formattedResults = formatSearchResults(results);
+        const outcome = await searchKnowledgeBase(query, { topK, rerank });
 
         return {
           content: [
             {
               type: "text",
-              text: formattedResults,
+              text: JSON.stringify({
+                query,
+                count: outcome.passages.length,
+                has_more: outcome.has_more,
+                results: outcome.passages,
+              }),
             },
           ],
         };

@@ -1,0 +1,220 @@
+/**
+ * Passage post-processing for semantic search.
+ *
+ * The knowledge base stores one Agentset document per book page, split into
+ * ~1024-character chunks with overlap. Retrieval therefore returns, unchanged:
+ *
+ *   - byte-identical chunks from pages that were ingested more than once
+ *     (same book_id/page_no, different documentId),
+ *   - adjacent chunks of the same page that share their overlap region,
+ *   - chunks that begin and end in the middle of a word.
+ *
+ * All three burn result slots or force the agent to spend a step on
+ * get_book_page. This module folds retrieved chunks into one passage per
+ * (book_id, page_no) and snaps the edges to sentence boundaries.
+ */
+
+export interface RawChunk {
+  id: string;
+  score: number;
+  text: string;
+  bookId: string;
+  bookTitle: string;
+  pageNo: string;
+  sequence: number;
+}
+
+export interface Passage {
+  book_id: number;
+  book_title: string;
+  page_no: number;
+  text: string;
+  score: number;
+  /** How many retrieved chunks were folded into this passage. */
+  chunks: number;
+  /** True when the passage begins at the page's first chunk (a real boundary). */
+  headIsPageStart: boolean;
+}
+
+/** Devanagari danda and double danda, plus Latin sentence enders. */
+const sentenceEndPattern = () => /[।॥]|[.?!](?=\s|$)/g;
+
+/** Marker inserted where two chunks of a page do not actually adjoin. */
+const GAP = " […] ";
+
+export function normalizeWhitespace(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Length of the longest suffix of `a` that is also a prefix of `b`.
+ * Used to stitch overlapping chunks without repeating the shared region.
+ */
+export function overlapLength(
+  a: string,
+  b: string,
+  minLength = 12,
+  maxLength = 600,
+): number {
+  const limit = Math.min(a.length, b.length, maxLength);
+  for (let n = limit; n >= minLength; n--) {
+    if (a.endsWith(b.slice(0, n))) return n;
+  }
+  return 0;
+}
+
+/**
+ * Cut `text` back to whole sentences at both ends.
+ *
+ * Chunk edges land mid-word, so the leading and trailing fragments are dropped
+ * rather than repaired — repairing would need the source page, which costs a
+ * round trip we are trying to save. Trimming is bounded: if honouring sentence
+ * boundaries would discard more than `maxTrim` characters at an edge, or shrink
+ * the passage below `minKeepRatio`, we fall back to a word boundary and mark the
+ * edge with an ellipsis so the agent can see the passage is clipped.
+ *
+ * `headIsPageStart` suppresses head trimming for the first chunk of a page: that
+ * edge is a real page boundary, not an arbitrary chunk cut, so there is nothing
+ * to repair and trimming would only throw away the opening sentence.
+ */
+export function trimToSentenceBoundaries(
+  text: string,
+  {
+    maxTrim = 220,
+    minKeepRatio = 0.5,
+    headIsPageStart = false,
+  }: { maxTrim?: number; minKeepRatio?: number; headIsPageStart?: boolean } = {},
+): string {
+  const source = normalizeWhitespace(text);
+  if (source.length < 80) return source;
+
+  const ends: number[] = [];
+  const pattern = sentenceEndPattern();
+  for (let m = pattern.exec(source); m !== null; m = pattern.exec(source)) {
+    ends.push(m.index + m[0].length);
+  }
+
+  // Head: start just after the first sentence end that falls inside the budget.
+  let start = 0;
+  const firstEnd = headIsPageStart ? undefined : ends.find((i) => i <= maxTrim);
+  if (firstEnd !== undefined) {
+    start = firstEnd;
+  } else if (!headIsPageStart) {
+    const space = source.indexOf(" ");
+    if (space > 0 && space <= maxTrim) start = space + 1;
+  }
+
+  // Tail: end at the last sentence end that falls inside the budget.
+  let end = source.length;
+  const lastEnd = [...ends].reverse().find((i) => source.length - i <= maxTrim);
+  if (lastEnd !== undefined && lastEnd > start) {
+    end = lastEnd;
+  } else {
+    const space = source.lastIndexOf(" ");
+    if (space > start && source.length - space <= maxTrim) end = space;
+  }
+
+  if (end - start < source.length * minKeepRatio) return source;
+
+  let trimmed = source.slice(start, end).trim();
+  if (start > 0 && firstEnd === undefined) trimmed = `… ${trimmed}`;
+  if (end < source.length && lastEnd === undefined) trimmed = `${trimmed} …`;
+  return trimmed;
+}
+
+/**
+ * Fold every chunk retrieved for one page into a single passage.
+ *
+ * Duplicates and chunks wholly contained in another chunk are dropped; chunks
+ * that share an overlap are stitched on it; anything left is joined with a gap
+ * marker so the agent is never shown two fragments as if they were continuous.
+ */
+export function mergePageChunks(chunks: RawChunk[]): Passage {
+  const sorted = [...chunks].sort((a, b) => a.sequence - b.sequence);
+
+  const kept: string[] = [];
+  for (const chunk of sorted) {
+    const text = normalizeWhitespace(chunk.text);
+    if (!text) continue;
+    if (kept.some((k) => k.includes(text))) continue;
+    // A later chunk may subsume an earlier one.
+    for (let i = kept.length - 1; i >= 0; i--) {
+      if (text.includes(kept[i])) kept.splice(i, 1);
+    }
+    kept.push(text);
+  }
+
+  let merged = kept[0] ?? "";
+  for (const next of kept.slice(1)) {
+    const overlap = overlapLength(merged, next);
+    merged = overlap > 0 ? merged + next.slice(overlap) : merged + GAP + next;
+  }
+
+  const best = sorted.reduce((a, b) => (b.score > a.score ? b : a));
+  return {
+    book_id: Number(best.bookId),
+    book_title: best.bookTitle,
+    page_no: Number(best.pageNo),
+    text: merged,
+    score: Math.max(...sorted.map((c) => c.score)),
+    chunks: sorted.length,
+    headIsPageStart: sorted[0]?.sequence === 0,
+  };
+}
+
+/**
+ * Group chunks by (book_id, page_no) and merge each group.
+ *
+ * Grouping on book+page rather than documentId is deliberate: pages ingested
+ * twice produce two documentIds holding the same text, and only a book+page key
+ * collapses them.
+ */
+export function foldChunksIntoPassages(chunks: RawChunk[]): Passage[] {
+  const groups = new Map<string, RawChunk[]>();
+  for (const chunk of chunks) {
+    const key = `${chunk.bookId}:${chunk.pageNo}`;
+    const group = groups.get(key);
+    if (group) group.push(chunk);
+    else groups.set(key, [chunk]);
+  }
+
+  return [...groups.values()]
+    .map(mergePageChunks)
+    .sort((a, b) => b.score - a.score);
+}
+
+/**
+ * Pick `limit` passages, preferring breadth of sources.
+ *
+ * A first pass takes passages in score order while no book exceeds
+ * `maxPerBook`; a second pass backfills from what is left. The cap therefore
+ * spreads results across books when the corpus allows it, but never returns
+ * fewer results than asked for — `topK` keeps meaning topK.
+ */
+export function selectDiverse(
+  passages: Passage[],
+  limit: number,
+  maxPerBook: number,
+): Passage[] {
+  const perBook = new Map<number, number>();
+  const selected: Passage[] = [];
+  const deferred: Passage[] = [];
+
+  for (const passage of passages) {
+    if (selected.length >= limit) break;
+    const used = perBook.get(passage.book_id) ?? 0;
+    if (used >= maxPerBook) {
+      deferred.push(passage);
+      continue;
+    }
+    perBook.set(passage.book_id, used + 1);
+    selected.push(passage);
+  }
+
+  for (const passage of deferred) {
+    if (selected.length >= limit) break;
+    selected.push(passage);
+  }
+
+  return selected.sort((a, b) => b.score - a.score).slice(0, limit);
+}

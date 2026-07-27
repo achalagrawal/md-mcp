@@ -1,16 +1,45 @@
 import { Agentset } from "agentset";
 import nodeFetch from "node-fetch";
 import { getAgentsetConfig } from "./config.js";
+import {
+  foldChunksIntoPassages,
+  selectDiverse,
+  type RawChunk,
+} from "./passages.js";
 
 export interface SearchOptions {
   topK?: number;
   rerank?: boolean;
+  page?: number;
+  bookIds?: string;
 }
 
-export interface SearchResult {
+export interface SearchPassage {
+  book_id: number;
+  book_title: string;
+  page_no: number;
   text: string;
-  metadata?: Record<string, string>;
+  score: number;
 }
+
+export interface SearchOutcome {
+  passages: SearchPassage[];
+  page: number;
+  has_more: boolean;
+  /** Chunks retrieved from the vector store before folding and selection. */
+  candidates_examined: number;
+}
+
+/**
+ * Chunks fetched per requested result. Retrieval routinely returns several
+ * chunks of the same page — and pages that were ingested twice — so asking for
+ * exactly topK chunks yields noticeably fewer than topK distinct sources.
+ * Over-fetching lets the fold-and-select pass below hand back a full topK.
+ */
+const OVERSAMPLE = 4;
+/** Upper bound the Agentset search API accepts for topK. */
+const MAX_CANDIDATES = 100;
+const MIN_CANDIDATES = 20;
 
 let agentsetInstance: Agentset | null = null;
 let namespaceId: string | null = null;
@@ -44,67 +73,81 @@ function initializeAgentset(): void {
   tenantId = config.tenantId;
 }
 
+function parseBookIds(bookIds?: string): string[] {
+  if (!bookIds) return [];
+  return bookIds
+    .split(",")
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0);
+}
+
 /**
- * Search the knowledge base using Agentset
+ * Search the knowledge base and return one passage per distinct book page.
+ *
+ * Retrieval over-fetches, folds every chunk of a page into a single passage,
+ * and then selects across books, so `topK` distinct sources come back rather
+ * than `topK` chunks that may all belong to the same passage.
  */
 export async function searchKnowledgeBase(
   query: string,
   options: SearchOptions = {},
-): Promise<SearchResult[]> {
-  // Initialize on first use
+): Promise<SearchOutcome> {
   initializeAgentset();
 
   if (!agentsetInstance || !namespaceId) {
     throw new Error("Agentset client not initialized");
   }
 
-  const { topK = 10, rerank = true } = options;
+  const { topK = 10, rerank = true, page = 1, bookIds } = options;
+  const wanted = topK * page;
+  const candidates = Math.min(
+    MAX_CANDIDATES,
+    Math.max(MIN_CANDIDATES, wanted * OVERSAMPLE),
+  );
+
+  const ids = parseBookIds(bookIds);
+  const filter = ids.length > 0 ? { book_id: { $in: ids } } : undefined;
 
   const namespace = agentsetInstance.namespace(namespaceId);
   const results = await namespace.search(
     query,
-    { topK, rerank },
+    { topK: candidates, rerank, ...(filter ? { filter } : {}) },
     tenantId ? { tenantId } : undefined,
   );
 
-  return results.map((item) => ({
-    text: item.text || "",
-    metadata: item.metadata as Record<string, string> | undefined,
-  }));
-}
-
-/**
- * Format search results for display to Claude
- */
-export function formatSearchResults(results: SearchResult[]): string {
-  if (results.length === 0) {
-    return "No results found.";
-  }
-
-  return results
-    .map((item, index) => {
-      const metadata = item.metadata || {};
-      let text = `--- Result ${index + 1} ---\n`;
-
-      // Add metadata if present
-      const relevantMetadata: Record<string, string> = {};
-      if (metadata.book_title) relevantMetadata["Book Title"] = metadata.book_title;
-      if (metadata.book_id) relevantMetadata["Book ID"] = metadata.book_id;
-      if (metadata.page_no) relevantMetadata["Page No"] = metadata.page_no;
-
-      if (Object.keys(relevantMetadata).length > 0) {
-        text += "Metadata:\n";
-        for (const [key, value] of Object.entries(relevantMetadata)) {
-          text += `  ${key}: ${value}\n`;
-        }
-        text += "\n";
-      }
-
-      text += "Content:\n";
-      text += item.text;
-      text += "\n\n---";
-
-      return text;
+  const chunks: RawChunk[] = results
+    .map((item) => {
+      const metadata = (item.metadata ?? {}) as Record<string, unknown>;
+      return {
+        id: item.id,
+        score: item.score,
+        text: item.text ?? "",
+        bookId: String(metadata.book_id ?? ""),
+        bookTitle: String(metadata.book_title ?? ""),
+        pageNo: String(metadata.page_no ?? ""),
+        sequence: Number(metadata.sequence_number ?? 0),
+      };
     })
-    .join("\n\n");
+    .filter((chunk) => chunk.text.length > 0 && chunk.bookId && chunk.pageNo);
+
+  const folded = foldChunksIntoPassages(chunks);
+
+  // One book may legitimately dominate a topic, so the cap is a preference
+  // rather than a limit: selectDiverse backfills past it when it has to.
+  const maxPerBook = Math.max(2, Math.ceil(topK / 3));
+  const selected = selectDiverse(folded, wanted, maxPerBook);
+  const window = selected.slice((page - 1) * topK, page * topK);
+
+  return {
+    passages: window.map((passage) => ({
+      book_id: passage.book_id,
+      book_title: passage.book_title,
+      page_no: passage.page_no,
+      text: passage.text,
+      score: Number(passage.score.toFixed(4)),
+    })),
+    page,
+    has_more: folded.length > page * topK,
+    candidates_examined: chunks.length,
+  };
 }
