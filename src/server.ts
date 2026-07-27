@@ -179,27 +179,30 @@ export function createServer(): McpServerType {
         .describe(
           "The word to lookup (can be in Hindi or Hinglish/romanized form)",
         ),
+      exact_only: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe(
+          "Return only exact matches, omitting the list of related terms (default: false)",
+        ),
     },
-    async ({ word }) => {
+    async ({ word, exact_only }) => {
       try {
-        const results = await lookupWord(word);
-
-        if (results.length === 0) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: `No definitions found for "${word}"`,
-              },
-            ],
-          };
-        }
+        const result = await lookupWord(word, { exactOnly: exact_only });
 
         return {
           content: [
             {
               type: "text",
-              text: JSON.stringify(results, null, 2),
+              text: JSON.stringify({
+                query: word,
+                exact: result.exact,
+                count: result.entries.length,
+                entries: result.entries,
+                related: result.related,
+                related_omitted: result.related_omitted,
+              }),
             },
           ],
         };
