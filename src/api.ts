@@ -45,24 +45,30 @@ interface BookPageResponseFull {
 }
 
 interface BookPageResponse {
-  book: {
-    id: number;
-    title: string;
-    category: string;
-  };
-  page: {
-    page_no: number;
-    content: string;
-  };
+  book_id: number;
+  book_title: string;
+  category: string;
+  page_no: number;
+  is_front_matter?: boolean;
+  content: string;
+  has_next: boolean;
+  has_previous: boolean;
 }
 
-interface TocEntry {
+interface TocEntryFull {
   id: number;
   chapter_name: string;
   page_no: number;
   parent: number | null;
   order: number;
-  children: TocEntry[];
+  children: TocEntryFull[];
+}
+
+interface TocEntry {
+  chapter_name: string;
+  page_no: number;
+  is_front_matter?: boolean;
+  children?: TocEntry[];
 }
 
 interface SearchResultFull {
@@ -164,20 +170,33 @@ export async function getBookPage(
     `/books/${bookId}/pages/${pageNo}/`
   );
   return {
-    book: {
-      id: fullResponse.book.id,
-      title: fullResponse.book.title,
-      category: fullResponse.book.category,
-    },
-    page: {
-      page_no: fullResponse.page.page_no,
-      content: fullResponse.page.content,
-    },
+    book_id: fullResponse.book.id,
+    book_title: fullResponse.book.title,
+    category: fullResponse.book.category,
+    page_no: fullResponse.page.page_no,
+    ...(fullResponse.page.page_no < 0 ? { is_front_matter: true } : {}),
+    content: fullResponse.page.content,
+    has_next: fullResponse.navigation.has_next,
+    has_previous: fullResponse.navigation.has_previous,
+  };
+}
+
+/**
+ * The API's row id, parent id and sort order describe the database, not the
+ * book — the nesting already carries the structure, so they are dropped.
+ */
+function simplifyToc(entry: TocEntryFull): TocEntry {
+  return {
+    chapter_name: entry.chapter_name,
+    page_no: entry.page_no,
+    ...(entry.page_no < 0 ? { is_front_matter: true } : {}),
+    ...(entry.children?.length ? { children: entry.children.map(simplifyToc) } : {}),
   };
 }
 
 export async function getBookToc(bookId: number): Promise<TocEntry[]> {
-  return fetchApi<TocEntry[]>(`/books/${bookId}/toc/`);
+  const full = await fetchApi<TocEntryFull[]>(`/books/${bookId}/toc/`);
+  return full.map(simplifyToc);
 }
 
 export async function searchBooks(

@@ -6,6 +6,45 @@ import { searchKnowledgeBase } from "./agentset.js";
 
 import type { McpServer as McpServerType } from "@modelcontextprotocol/sdk/server/mcp.js";
 
+/**
+ * Every tool answers with the same envelope: compact JSON in a single text
+ * block, `count` plus `results`, and tool-specific fields alongside. One shape
+ * means one parser on the client, and compact JSON rather than pretty-printed
+ * matters because each response is replayed on every later turn of the calling
+ * agent's conversation.
+ *
+ * `structuredContent` is deliberately not set: the MCP spec has servers repeat
+ * the same payload as text for compatibility, and this server's client reads
+ * the text block, so declaring it would double the bytes on the wire for no
+ * gain here. Adding it later is a change to this function alone.
+ */
+type Envelope = Record<string, unknown> & { results?: unknown[] };
+
+function reply(payload: Envelope) {
+  const count = payload.results?.length;
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(count === undefined ? payload : { count, ...payload }),
+      },
+    ],
+  };
+}
+
+function replyError(action: string, error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify({ error: `Failed to ${action}: ${message}` }),
+      },
+    ],
+    isError: true,
+  };
+}
+
 export function createServer(): McpServerType {
   const server = new McpServer({
     name: "madhyasth-darshan",
@@ -15,29 +54,16 @@ export function createServer(): McpServerType {
   // Tool 1: list_books - Get all published books
   server.tool(
     "list_books",
-    "Get a list of all the books from the Madhyasth Darshan library",
+    "List every book in the Madhyasth Darshan library with its id, title, author and page count. " +
+      "Call this when you need a book_id to scope a search to particular books, when the user asks " +
+      "what texts exist, or to map a book title someone mentioned to its id. The list is small and " +
+      "stable, so one call per conversation is enough.",
     {},
     async () => {
       try {
-        const books = await listBooks();
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(books, null, 2),
-            },
-          ],
-        };
+        return reply({ results: await listBooks() });
       } catch (error) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Error fetching books: ${error instanceof Error ? error.message : String(error)}`,
-            },
-          ],
-          isError: true,
-        };
+        return replyError("list books", error);
       }
     },
   );
@@ -45,38 +71,27 @@ export function createServer(): McpServerType {
   // Tool 2: get_book_page - Get a specific page from a book
   server.tool(
     "get_book_page",
-    "Get a specific page from a book. Returns book info (id, title, category) and page content (page_no, content).",
+    "Read one full page of a book. Call this after a search when you need more than the returned " +
+      "passage — the argument continuing past it, or the surrounding context of a quotation — and " +
+      "to read on page by page from somewhere you already are. Take book_id and page_no straight " +
+      "from a search result or from get_book_toc. Negative page numbers are front matter " +
+      "(preface, contents) rather than numbered pages.",
     {
-      book_id: z.number().describe("The ID of the book."),
+      book_id: z.number().describe("The ID of the book, from list_books or a search result."),
       page_no: z
         .number()
         .optional()
         .default(1)
         .describe(
-          "Page number (can be negative for preface pages, defaults to 1)",
+          "Page number (negative numbers are front matter such as the preface; defaults to 1)",
         ),
     },
     async ({ book_id, page_no }) => {
       try {
-        const pageData = await getBookPage(book_id, page_no);
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(pageData, null, 2),
-            },
-          ],
-        };
+        const { has_next, has_previous, ...page } = await getBookPage(book_id, page_no);
+        return reply({ has_next, has_previous, results: [page] });
       } catch (error) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Error fetching book page: ${error instanceof Error ? error.message : String(error)}`,
-            },
-          ],
-          isError: true,
-        };
+        return replyError("fetch book page", error);
       }
     },
   );
@@ -84,46 +99,38 @@ export function createServer(): McpServerType {
   // Tool 3: get_book_toc - Get table of contents for a book
   server.tool(
     "get_book_toc",
-    "Get the hierarchical table of contents for a book",
+    "Get one book's chapter structure with the page each chapter starts on. Call this to find " +
+      "where a topic is treated before reading pages, to answer questions about how a book is " +
+      "organised, or to give a reader a route through it. For finding specific content, search " +
+      "first — semantic_search lands on the passage directly.",
     {
       book_id: z.number().describe("The ID of the book"),
     },
     async ({ book_id }) => {
       try {
-        const toc = await getBookToc(book_id);
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(toc, null, 2),
-            },
-          ],
-        };
+        return reply({ book_id, results: await getBookToc(book_id) });
       } catch (error) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Error fetching table of contents: ${error instanceof Error ? error.message : String(error)}`,
-            },
-          ],
-          isError: true,
-        };
+        return replyError("fetch table of contents", error);
       }
     },
   );
 
-  // Tool 4: search_books - Full-text search across book content
+  // Tool 4: lexical_search_books - Full-text search across book content
   server.tool(
     "lexical_search_books",
-    "Lexical search across all books. Returns paginated results with snippets. Use for exact word matches. Supports pagination via the 'page' parameter.",
+    "Find literal occurrences of a word or phrase across the books. Call this when the wording " +
+      "itself is the point: the user names a specific term and wants to see where it appears, you " +
+      "need how often or in which books a term is used, or you are tracing a quotation. Matches " +
+      "characters, not meaning, so query in Devanagari — an English query will not match the Hindi " +
+      "text. For a question about an idea rather than a word, use semantic_search instead. " +
+      "Returns snippets with match offsets, ten per page; scope with book_ids and walk results with page.",
     {
-      query: z.string().describe("Search query"),
+      query: z.string().describe("Exact word or phrase to find, in Devanagari"),
       book_ids: z
         .string()
         .optional()
         .describe(
-          "Optional comma-separated list of book IDs to search within (e.g., '1,2,3')",
+          "Optional comma-separated list of book IDs to search within (e.g., '1,2,3'), from list_books",
         ),
       page: z
         .number()
@@ -136,33 +143,16 @@ export function createServer(): McpServerType {
     async ({ query, book_ids, page }) => {
       try {
         const results = await searchBooks(query, book_ids, page);
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                query,
-                total_matches: results.count,
-                page: results.current_page,
-                total_pages: results.total_pages,
-                has_more: results.has_next,
-                count: results.results.length,
-                results: results.results,
-              }),
-            },
-          ],
-        };
+        return reply({
+          query,
+          total_matches: results.count,
+          page: results.current_page,
+          total_pages: results.total_pages,
+          has_more: results.has_next,
+          results: results.results,
+        });
       } catch (error) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Error searching books: ${error instanceof Error ? error.message : String(error)}`,
-            },
-          ],
-          isError: true,
-        };
+        return replyError("search books", error);
       }
     },
   );
@@ -170,7 +160,13 @@ export function createServer(): McpServerType {
   // Tool 5: lookup_paribhasha - Lookup word definitions
   server.tool(
     "lookup_paribhasha",
-    "Lookup word definitions from the Madhyasth Darshan paribhasha (lexicon/dictionary). Searches case-insensitively across Hindi and Hinglish (romanized) terms.",
+    "Get the Madhyasth Darshan definition of a term from its paribhasha (lexicon). Call this " +
+      "whenever a term of the darshan appears and its precise sense matters — before explaining it, " +
+      "translating it, or reasoning from it — because these terms are defined far more narrowly than " +
+      "their everyday Hindi meaning. Accepts Devanagari or romanized Hinglish. Returns the matching " +
+      "definition plus the names of related terms, which can be passed straight back for a follow-up " +
+      "lookup. This is a dictionary, not a search: use semantic_search to find where a term is " +
+      "discussed in the books.",
     {
       word: z
         .string()
@@ -188,32 +184,15 @@ export function createServer(): McpServerType {
     async ({ word, exact_only }) => {
       try {
         const result = await lookupWord(word, { exactOnly: exact_only });
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                query: word,
-                exact: result.exact,
-                count: result.entries.length,
-                entries: result.entries,
-                related: result.related,
-                related_omitted: result.related_omitted,
-              }),
-            },
-          ],
-        };
+        return reply({
+          query: word,
+          exact: result.exact,
+          related: result.related,
+          related_omitted: result.related_omitted,
+          results: result.entries,
+        });
       } catch (error) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Error looking up word: ${error instanceof Error ? error.message : String(error)}`,
-            },
-          ],
-          isError: true,
-        };
+        return replyError("look up word", error);
       }
     },
   );
@@ -221,49 +200,63 @@ export function createServer(): McpServerType {
   // Tool 6: semantic_search - Semantic search in knowledge base using Agentset
   server.tool(
     "semantic_search",
-    "Search the Madhyasth Darshan knowledge base using semantic search.",
+    "Find passages about an idea, question or theme across the Madhyasth Darshan texts. This is " +
+      "the search to reach for on a study question — what the darshan says about a concept, how it " +
+      "treats a situation, where two ideas connect — including when you do not know the Hindi wording " +
+      "used in the books: it matches meaning, so an English question retrieves Hindi passages. " +
+      "Returns one whole-sentence passage per book page, each with book_id and page_no for citation " +
+      "and for get_book_page. Use lexical_search_books instead when you need occurrences of an exact " +
+      "word. Scope to particular books with book_ids, and reach further down the ranking with page.",
     {
-      query: z.string().describe("The search query"),
+      query: z
+        .string()
+        .describe("The question or theme to search for; English or Hindi both work"),
       topK: z
         .number()
         .min(1)
         .max(100)
         .optional()
         .default(10)
-        .describe("Maximum number of results to return (1-100, defaults to 10)"),
+        .describe(
+          "How many passages to return, each from a distinct book page (1-100, defaults to 10)",
+        ),
+      page: z
+        .number()
+        .int()
+        .min(1)
+        .optional()
+        .default(1)
+        .describe(
+          "Page through the ranking: page 2 returns the next topK passages (default: 1)",
+        ),
+      book_ids: z
+        .string()
+        .optional()
+        .describe(
+          "Optional comma-separated list of book IDs to search within (e.g., '110,139'), from list_books",
+        ),
       rerank: z
         .boolean()
         .optional()
         .default(true)
         .describe("Whether to rerank results by relevance (defaults to true)"),
     },
-    async ({ query, topK, rerank }) => {
+    async ({ query, topK, page, book_ids, rerank }) => {
       try {
-        const outcome = await searchKnowledgeBase(query, { topK, rerank });
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                query,
-                count: outcome.passages.length,
-                has_more: outcome.has_more,
-                results: outcome.passages,
-              }),
-            },
-          ],
-        };
+        const outcome = await searchKnowledgeBase(query, {
+          topK,
+          rerank,
+          page,
+          bookIds: book_ids,
+        });
+        return reply({
+          query,
+          page: outcome.page,
+          has_more: outcome.has_more,
+          results: outcome.passages,
+        });
       } catch (error) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Error performing semantic search: ${error instanceof Error ? error.message : String(error)}`,
-            },
-          ],
-          isError: true,
-        };
+        return replyError("perform semantic search", error);
       }
     },
   );

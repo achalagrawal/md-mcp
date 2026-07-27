@@ -20,9 +20,30 @@ Once added, the connector is available in the Claude mobile and desktop apps on 
 | `list_books` | List all published books in the library |
 | `get_book_page` | Read a specific page of a book |
 | `get_book_toc` | Get a book's hierarchical table of contents |
-| `lexical_search_books` | Full-text search across books (paginated, exact word matches) |
+| `lexical_search_books` | Literal word/phrase search across books (paginated, Devanagari) |
 | `semantic_search` | Meaning-based search across the knowledge base (Agentset) |
 | `lookup_paribhasha` | Look up definitions of Madhyasth Darshan terms (Hindi or Hinglish) |
+
+### Response shape
+
+Every tool returns one text block of compact JSON with the same envelope, so a
+client needs a single parser:
+
+```json
+{ "count": 6, "query": "...", "has_more": true, "results": [ ... ] }
+```
+
+Errors come back as `{"error": "..."}` with `isError` set. Results that refer to
+the books always carry `book_id` and `page_no` for citation and for
+`get_book_page`; front matter, which the backend numbers -1, -2, -3, is marked
+`is_front_matter`.
+
+The responses are consumed by LLM agents, which replay every byte on each
+subsequent turn, so the tools return no presentation markup, no repeated
+fields and no pretty-printing. `semantic_search` returns one passage per book
+page — chunks of a page are merged and pages ingested twice are collapsed — and
+passages are trimmed to whole sentences on Devanagari danda (`।`, `॥`) or Latin
+`.?!`.
 
 ## Self-hosting
 
@@ -58,6 +79,7 @@ Credentials are injected at runtime via environment variables — no secrets are
 ```bash
 pnpm run dev        # build + launch MCP Inspector (stdio)
 pnpm run start:http # run the HTTP server locally on :3000
+pnpm run test       # build + run the unit tests
 ```
 
 ## Architecture
@@ -66,6 +88,7 @@ pnpm run start:http # run the HTTP server locally on :3000
 - `src/index.ts` — stdio entry point (local/Claude Desktop)
 - `src/http.ts` — Streamable HTTP entry point (remote/connector)
 - `src/api.ts` — Madhyasth Darshan REST API client (`https://db.madhyasth.org/api/v1`)
-- `src/agentset.ts` — Agentset semantic search
+- `src/agentset.ts` — Agentset semantic search (over-fetch, then fold and select)
+- `src/passages.ts` — merging, sentence trimming and source diversity for retrieved chunks
 - `src/paribhasha.ts` — bundled lexicon lookup (`paribhasha.json`)
 - `src/config.ts` — credentials from `process.env`, falling back to a bundled `.env`
