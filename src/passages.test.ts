@@ -113,10 +113,15 @@ test("trimming leaves a page-start head alone", () => {
   assert.equal(trimToSentenceBoundaries(text, { headIsPageStart: true }), text);
 });
 
-test("trimming keeps the passage when honouring boundaries would gut it", () => {
-  // One long sentence with no interior boundary inside the trim budget.
-  const text = `${"शब्द ".repeat(60)}।`;
-  assert.equal(trimToSentenceBoundaries(text).length > text.length * 0.5, true);
+test("a sentence longer than the budget is clipped to words and marked", () => {
+  // One long sentence, so honouring its boundaries would discard the passage.
+  const text = `खण्ड ${"शब्द ".repeat(60)}टुकड`;
+  const trimmed = trimToSentenceBoundaries(text);
+
+  assert.ok(trimmed.length > text.length * 0.5, "content is kept");
+  assert.ok(trimmed.startsWith("… "), trimmed.slice(0, 20));
+  assert.ok(trimmed.endsWith(" …"), trimmed.slice(-20));
+  assert.ok(!trimmed.includes("टुकड"), "the partial trailing word is dropped");
 });
 
 test("selection lets a lower-scoring book in rather than stacking one book", () => {

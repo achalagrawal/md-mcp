@@ -94,31 +94,46 @@ export function trimToSentenceBoundaries(
     ends.push(m.index + m[0].length);
   }
 
-  // Head: start just after the first sentence end that falls inside the budget.
+  // Each edge is decided on its own: a passage may open on a clean sentence and
+  // still end mid-word, and one unrepairable edge should not cost us the other.
+  const budget = Math.min(maxTrim, source.length * (1 - minKeepRatio));
+
   let start = 0;
-  const firstEnd = headIsPageStart ? undefined : ends.find((i) => i <= maxTrim);
-  if (firstEnd !== undefined) {
-    start = firstEnd;
-  } else if (!headIsPageStart) {
-    const space = source.indexOf(" ");
-    if (space > 0 && space <= maxTrim) start = space + 1;
+  let headClipped = false;
+  if (!headIsPageStart) {
+    const firstEnd = ends.find((i) => i <= budget);
+    if (firstEnd !== undefined) {
+      start = firstEnd;
+    } else {
+      // No sentence boundary within budget: settle for dropping the partial word.
+      const space = source.indexOf(" ");
+      if (space > 0 && space <= budget) {
+        start = space + 1;
+        headClipped = true;
+      }
+    }
   }
 
-  // Tail: end at the last sentence end that falls inside the budget.
   let end = source.length;
-  const lastEnd = [...ends].reverse().find((i) => source.length - i <= maxTrim);
-  if (lastEnd !== undefined && lastEnd > start) {
+  let tailClipped = false;
+  const lastEnd = [...ends]
+    .reverse()
+    .find((i) => i > start && source.length - i <= budget);
+  if (lastEnd !== undefined) {
     end = lastEnd;
   } else {
     const space = source.lastIndexOf(" ");
-    if (space > start && source.length - space <= maxTrim) end = space;
+    if (space > start) {
+      end = space;
+      tailClipped = true;
+    }
   }
 
-  if (end - start < source.length * minKeepRatio) return source;
-
+  // An ellipsis marks an edge we could only clip to a word, so the agent can
+  // see the passage is a fragment rather than a complete thought.
   let trimmed = source.slice(start, end).trim();
-  if (start > 0 && firstEnd === undefined) trimmed = `… ${trimmed}`;
-  if (end < source.length && lastEnd === undefined) trimmed = `${trimmed} …`;
+  if (headClipped) trimmed = `… ${trimmed}`;
+  if (tailClipped) trimmed = `${trimmed} …`;
   return trimmed;
 }
 
