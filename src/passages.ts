@@ -129,7 +129,7 @@ export function trimToSentenceBoundaries(
  * that share an overlap are stitched on it; anything left is joined with a gap
  * marker so the agent is never shown two fragments as if they were continuous.
  */
-export function mergePageChunks(chunks: RawChunk[]): Passage {
+export function mergePageChunks(chunks: RawChunk[], maxChars = 1800): Passage {
   const sorted = [...chunks].sort((a, b) => a.sequence - b.sequence);
 
   const kept: string[] = [];
@@ -151,15 +151,37 @@ export function mergePageChunks(chunks: RawChunk[]): Passage {
   }
 
   const best = sorted.reduce((a, b) => (b.score > a.score ? b : a));
+  const clamped = clampToBestRegion(merged, normalizeWhitespace(best.text), maxChars);
+
   return {
     book_id: Number(best.bookId),
     book_title: best.bookTitle,
     page_no: Number(best.pageNo),
-    text: merged,
+    text: clamped.text,
     score: Math.max(...sorted.map((c) => c.score)),
     chunks: sorted.length,
-    headIsPageStart: sorted[0]?.sequence === 0,
+    headIsPageStart: sorted[0]?.sequence === 0 && clamped.startsAtHead,
   };
+}
+
+/**
+ * Keep a merged passage within `maxChars` by windowing it around the
+ * highest-scoring chunk, so a page whose chunks all matched cannot spend the
+ * whole response budget on its own.
+ */
+function clampToBestRegion(
+  merged: string,
+  anchor: string,
+  maxChars: number,
+): { text: string; startsAtHead: boolean } {
+  if (merged.length <= maxChars) return { text: merged, startsAtHead: true };
+
+  const anchorAt = merged.indexOf(anchor);
+  const centre =
+    anchorAt === -1 ? maxChars / 2 : anchorAt + Math.min(anchor.length, maxChars) / 2;
+  const start = Math.max(0, Math.min(merged.length - maxChars, Math.round(centre - maxChars / 2)));
+
+  return { text: merged.slice(start, start + maxChars), startsAtHead: start === 0 };
 }
 
 /**
@@ -179,7 +201,7 @@ export function foldChunksIntoPassages(chunks: RawChunk[]): Passage[] {
   }
 
   return [...groups.values()]
-    .map(mergePageChunks)
+    .map((group) => mergePageChunks(group))
     .sort((a, b) => b.score - a.score);
 }
 

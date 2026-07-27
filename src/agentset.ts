@@ -4,6 +4,7 @@ import { getAgentsetConfig } from "./config.js";
 import {
   foldChunksIntoPassages,
   selectDiverse,
+  trimToSentenceBoundaries,
   type RawChunk,
 } from "./passages.js";
 
@@ -143,7 +144,9 @@ export async function searchKnowledgeBase(
       book_id: passage.book_id,
       book_title: passage.book_title,
       page_no: passage.page_no,
-      text: passage.text,
+      text: trimToSentenceBoundaries(passage.text, {
+        headIsPageStart: passage.headIsPageStart,
+      }),
       score: Number(passage.score.toFixed(4)),
     })),
     page,

@@ -11,7 +11,8 @@
     "build": "tsc && cp paribhasha.json build/ && cp .env build/ && chmod 755 build/index.js build/http.js",
     "start:http": "node build/http.js",
     "inspect": "pnpm dlx @modelcontextprotocol/inspector node build/index.js",
-    "dev": "pnpm run build && pnpm run inspect"
+    "dev": "pnpm run build && pnpm run inspect",
+    "test": "tsc && node --test build/*.test.js"
   },
   "files": [
     "build"
