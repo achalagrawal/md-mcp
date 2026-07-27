@@ -137,21 +137,19 @@ export function createServer(): McpServerType {
       try {
         const results = await searchBooks(query, book_ids, page);
 
-        // Format output with pagination info
-        const paginationInfo = `Search Results (Page ${results.current_page} of ${results.total_pages})
-  Total: ${results.count} results (showing ${results.results.length} per page)
-  Has Next Page: ${results.has_next}
-  Has Previous Page: ${results.has_previous}
-
-  Results:`;
-
-        const fullOutput = paginationInfo + "\n" + JSON.stringify(results.results, null, 2);
-
         return {
           content: [
             {
               type: "text",
-              text: fullOutput,
+              text: JSON.stringify({
+                query,
+                total_matches: results.count,
+                page: results.current_page,
+                total_pages: results.total_pages,
+                has_more: results.has_next,
+                count: results.results.length,
+                results: results.results,
+              }),
             },
           ],
         };

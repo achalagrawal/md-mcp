@@ -77,9 +77,13 @@ interface SearchResultFull {
 interface SearchResult {
   book_id: number;
   book_title: string;
-  page_number: number;
+  /** Named page_no to match get_book_page; negative on front matter. */
+  page_no: number;
+  /** Present and true only for front matter, which has no printed page number. */
+  is_front_matter?: boolean;
   snippet: string;
-  query: string;
+  /** [start, length] of each query match within `snippet`, for clients that highlight. */
+  match_offsets: Array<[number, number]>;
 }
 
 interface SearchResponseFull {
@@ -93,10 +97,37 @@ interface SearchResponse {
   count: number;
   current_page: number;
   total_pages: number;
-  page_size: number;
   has_next: boolean;
-  has_previous: boolean;
   results: SearchResult[];
+}
+
+/**
+ * Strip the API's presentation markup from a snippet, recording where the
+ * matches were.
+ *
+ * The backend wraps every hit in `<span class="highlight">…</span>` and ignores
+ * `highlight=false`. An LLM consumer cannot use the markup and pays for it on
+ * every replay of the conversation, so the tags come off here and the caller
+ * gets offsets it can decorate with instead.
+ */
+export function stripHighlights(snippet: string): {
+  text: string;
+  offsets: Array<[number, number]>;
+} {
+  const pattern = /<span class="highlight">(.*?)<\/span>/gs;
+  const offsets: Array<[number, number]> = [];
+  let text = "";
+  let cursor = 0;
+
+  for (let m = pattern.exec(snippet); m !== null; m = pattern.exec(snippet)) {
+    text += snippet.slice(cursor, m.index);
+    offsets.push([text.length, m[1].length]);
+    text += m[1];
+    cursor = m.index + m[0].length;
+  }
+  text += snippet.slice(cursor);
+
+  return { text, offsets };
 }
 
 async function fetchApi<T>(endpoint: string): Promise<T> {
@@ -166,23 +197,30 @@ export async function searchBooks(
     `/search/?${params.toString()}`
   );
 
-  // Calculate pagination metadata
-  const pageSize = fullResponse.results.length || 10; // Estimate from current results
-  const totalPages = Math.ceil(fullResponse.count / pageSize);
+  // A full page tells us the page size; on the last page the size is unknown
+  // but the page count is simply the page we are on.
+  const hasNext = fullResponse.next !== null;
+  const totalPages = hasNext
+    ? Math.ceil(fullResponse.count / Math.max(1, fullResponse.results.length))
+    : page;
 
   return {
     count: fullResponse.count,
     current_page: page,
     total_pages: totalPages,
-    page_size: pageSize,
-    has_next: fullResponse.next !== null,
-    has_previous: fullResponse.previous !== null,
-    results: fullResponse.results.map((result) => ({
-      book_id: result.book_id,
-      book_title: result.book_title,
-      page_number: result.page_number,
-      snippet: result.snippet,
-      query: result.query,
-    })),
+    has_next: hasNext,
+    results: fullResponse.results.map((result) => {
+      const { text, offsets } = stripHighlights(result.snippet);
+      return {
+        book_id: result.book_id,
+        book_title: result.book_title,
+        page_no: result.page_number,
+        // Front matter is numbered -1, -2, -3 and has no printed page number;
+        // flagging it stops the agent citing "page -2" to the reader.
+        ...(result.page_number < 0 ? { is_front_matter: true } : {}),
+        snippet: text,
+        match_offsets: offsets,
+      };
+    }),
   };
 }
