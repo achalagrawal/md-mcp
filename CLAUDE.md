@@ -81,8 +81,8 @@ The MCP server follows a clean, four-layered architecture:
 2. `get_book_page` - Parameters: book_id (required), page_no (optional, defaults to 1)
 3. `get_book_toc` - Parameter: book_id (required)
 4. `lexical_search_books` - Parameters: query (required), book_ids (optional, comma-separated), page (optional, defaults to 1)
-5. `lookup_paribhasha` - Parameter: word (required, supports Hindi and Hinglish)
-6. `semantic_search` - Parameters: query (required), topK (optional, 1-100, default 10), rerank (optional, boolean, default true)
+5. `lookup_paribhasha` - Parameters: word (required, supports Hindi and Hinglish), exact_only (optional, defaults to false)
+6. `semantic_search` - Parameters: query (required), topK (optional, 1-100, default 10), page (optional, defaults to 1), book_ids (optional, comma-separated), rerank (optional, boolean, default true)
 
 **Pattern:** Each tool wraps an async function call in try-catch, returning standardized response objects
 
@@ -119,8 +119,19 @@ The MCP server follows a clean, four-layered architecture:
 - `GET /search/?q={query}&highlight=false&book_ids={ids}` - Search with filters
 
 **Transformation Examples:**
-- `BookPageResponseFull` → `BookPageResponse` (removes html_content, tables, images)
-- `SearchResultFull` → `SearchResult` (removes hard_pageno field)
+- `BookPageResponseFull` → `BookPageResponse` (removes html_content, tables, images; flattens to book_id/book_title/page_no/content)
+- `SearchResultFull` → `SearchResult` (removes hard_pageno and the per-result `query` echo)
+- `TocEntryFull` → `TocEntry` (removes database row id, parent pointer and sort order)
+
+**Snippet handling:** the backend ignores `highlight=false` and returns
+`<span class="highlight">` markup regardless. `stripHighlights()` removes it and
+returns `match_offsets` into the plain text instead — LLM consumers cannot use
+the markup and pay for it on every replay of the conversation.
+
+**Front matter:** the backend numbers front matter -1, -2, -3. Any result
+carrying a negative `page_no` is flagged `is_front_matter` so the agent does not
+cite "page -2" as a printed page. The negative values themselves are preserved:
+`get_book_page` accepts them.
 
 ### `/Users/achal/Code/md-mcp/src/config.ts` - Configuration Loader
 **Role:** Loads Agentset credentials from .env file
@@ -147,18 +158,37 @@ interface AgentsetConfig {
 
 **Key Responsibilities:**
 - Initializes Agentset client with credentials from config.ts
-- Provides `searchKnowledgeBase()` function for semantic search
-- Formats search results with metadata and content
+- Provides `searchKnowledgeBase()`, which returns one passage per book page
 - Implements singleton pattern for Agentset client initialization
 
 **Search Options:**
-- `topK`: Number of results to return (1-100, default 10)
+- `topK`: Number of passages to return (1-100, default 10)
+- `page`: Window into the ranking; page 2 returns the next topK passages
+- `bookIds`: Comma-separated book IDs, applied as an Agentset metadata filter
 - `rerank`: Whether to rerank by relevance (default true)
 
-**Result Formatting:**
-- Extracts metadata fields (book_title, book_id, page_no)
-- Structures results with clear separators
-- Returns human-readable formatted text
+**Retrieval shape:** the knowledge base holds one Agentset document per book
+page, chunked to ~1024 characters with overlap, and some pages were ingested
+more than once. Asking Agentset for exactly `topK` chunks therefore yields
+noticeably fewer distinct sources. `searchKnowledgeBase()` over-fetches four
+chunks per requested result and hands them to `passages.ts`.
+
+### `/Users/achal/Code/md-mcp/src/passages.ts` - Passage Assembly
+**Role:** Turns retrieved chunks into citable passages
+
+**Pipeline:**
+1. Group chunks by `(book_id, page_no)` — not by documentId, since duplicate
+   ingests of one page have different documentIds
+2. Drop duplicates and contained fragments; stitch adjacent chunks on their
+   shared overlap, or join with `[…]` where they do not adjoin
+3. Window a merged passage to 1800 characters around its best-scoring chunk
+4. Trim each edge to a sentence boundary (Devanagari `।`/`॥`, Latin `.?!`),
+   falling back to a word boundary marked `…`. The head of a page's first chunk
+   is left alone: that edge is a page boundary, not a chunk cut
+5. Select across books with a soft per-book cap that backfills, so `topK`
+   distinct sources come back rather than `topK` chunks
+
+Covered by `src/passages.test.ts` (`pnpm run test`).
 
 ### `/Users/achal/Code/md-mcp/src/paribhasha.ts` - Lexicon Lookup
 **Role:** Local word definition lookups with caching
@@ -166,8 +196,8 @@ interface AgentsetConfig {
 **Key Responsibilities:**
 - Loads paribhasha.json bundled during build
 - Implements singleton pattern with `paribhashaCache`
-- Case-insensitive search across hindi, hinglish, and key fields
-- Returns array of matching entries
+- Case-insensitive matching across the hindi and hinglish fields
+- Returns the closest entries in full plus the *names* of related terms
 
 **Data Structure:**
 ```typescript
@@ -179,7 +209,14 @@ interface ParibhashaEntry {
 }
 ```
 
-**Search Mechanism:** Substring matching on lowercase values - finds partial matches across all text fields
+**Search Mechanism:** matches are ranked exact → prefix → whole word →
+substring, and only the closest are expanded. Expanding every substring match
+made a common stem ruinous: "jeevan" hits 25 entries (sahjeevan, jeevan chakra,
+madhyastha jeevan…), which cost 5,341 characters before this ranking existed.
+Everything below the closest match is named as `"देवनागरी (hinglish)"` so the
+agent can drill down for the price of one line. A query with no exact hit
+expands its single closest match, so a near miss still returns a definition
+rather than costing a step. `exactOnly` drops the related list entirely.
 
 ### `/Users/achal/Code/md-mcp/paribhasha.json` - Lexicon Data
 **Role:** Bundled philosophical terminology database
@@ -212,7 +249,7 @@ interface ParibhashaEntry {
   - `agentset` - Semantic search client
   - `node-fetch` - HTTP client for Agentset
 - **devDependencies:** TypeScript tooling
-- **Scripts:** `build` - Compiles TypeScript and bundles paribhasha.json and .env
+- **Scripts:** `build` - Compiles TypeScript and bundles paribhasha.json and .env; `test` - builds, then runs the node:test suites in build/
 - **package manager:** pnpm@10.18.2
 
 ### `/Users/achal/Code/md-mcp/tsconfig.json` - TypeScript Configuration
@@ -237,26 +274,42 @@ interface ParibhashaEntry {
 
 ## Important Patterns and Conventions
 
-### 1. Error Handling Pattern
-All tools use consistent error handling:
+### 0. Responses are consumed by LLM agents — size is correctness
+
+The client is an agent, not a person. Everything a tool returns is persisted
+into that agent's conversation and replayed on every later turn, and the agent
+runs on a step budget (5 ordinary, 12 in study mode), so any result that needs
+a follow-up call to be usable costs a step it may not have. Two rules follow:
+
+- Return no presentation markup, no repeated fields, no pretty-printing, and
+  no database bookkeeping the agent cannot act on.
+- Prefer making a result complete over making it short. Merging a page's chunks
+  and trimming to whole sentences costs bytes but saves a `get_book_page` call.
+
+**`book_id` and `page_no` must survive every change.** Study mode cites book and
+page to the reader, and `get_book_page` takes them as arguments.
+
+### 1. One Response Envelope
+Every tool returns a single text block of compact JSON in the same shape, so a
+client needs one parser rather than one per tool. `reply()` and `replyError()`
+in `server.ts` are the only places that build it:
+
 ```typescript
-try {
-  const data = await someAsyncFunction();
-  return {
-    content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
-  };
-} catch (error) {
-  return {
-    content: [{ type: "text", text: `Error: ${error.message}` }],
-    isError: true,
-  };
-}
+// success — `count` is derived from results
+{ "count": 6, "query": "...", "has_more": true, "results": [ ... ] }
+// failure — accompanied by isError: true
+{ "error": "Failed to fetch book page: ..." }
 ```
+
+`structuredContent` is deliberately not set. The MCP spec has servers repeat the
+same payload as a text block for compatibility, and the consuming client reads
+the text block, so declaring it would double the bytes on the wire for no gain.
+Enabling it later is a change to `reply()` alone.
 
 ### 2. Response Normalization
 API responses are transformed to reduce noise:
-- Removes fields not needed by Claude (images, HTML, metadata)
-- Keeps essential information (page content, book metadata)
+- Removes fields not needed by an agent (images, HTML, row ids, markup)
+- Keeps essential information (page content, book metadata, book_id/page_no)
 - Maintains hierarchical structure for TOC
 
 ### 3. Input Validation with Zod
@@ -264,6 +317,13 @@ Each tool parameter is validated using Zod schemas:
 - Provides type safety and runtime validation
 - Descriptions serve as tool documentation for Claude
 - Optional parameters have defaults (e.g., page_no defaults to 1)
+
+### 3a. Tool descriptions say *when* to call
+Recent Claude models reach for tools conservatively, so each description states
+the situations that should trigger it and how it differs from its neighbours —
+particularly `semantic_search` (meaning; use for study questions) versus
+`lexical_search_books` (characters; use when the exact wording is the point).
+Keep that contrast intact when editing either one.
 
 ### 4. Caching Strategy
 Paribhasha lexicon uses lazy singleton caching:
@@ -342,6 +402,15 @@ pnpm run build
 
 ### Development and Testing
 
+#### Unit tests
+```bash
+pnpm run test
+```
+Builds, then runs the `node:test` suites compiled into `build/`. They cover the
+parts where a subtle regression is invisible in a response but expensive for the
+agent: chunk merging and overlap stitching, sentence trimming, source-diversity
+selection, paribhasha ranking, and highlight stripping.
+
 #### MCP Inspector
 The MCP Inspector is a web-based debugging tool that allows you to test and interact with the MCP server without setting up a full MCP client.
 
@@ -398,10 +467,10 @@ pnpm run dev        # Build + launch inspector (recommended for development)
 User/Claude
     │
     ▼
-StdioServerTransport
+StdioServerTransport (index.ts) / StreamableHTTPServerTransport (http.ts)
     │
     ▼
-McpServer (index.ts)
+McpServer (server.ts)
     ├── listBooks()
     ├── getBookPage()         ──┐
     ├── getBookToc()          ──┤──→ api.ts (fetchApi) ──→ Madhyasth REST API
@@ -413,7 +482,9 @@ McpServer (index.ts)
                                       │
                                       ├──→ config.ts (getAgentsetConfig) ──→ .env
                                       │
-                                      └──→ Agentset SDK ──→ Agentset API
+                                      ├──→ Agentset SDK ──→ Agentset API
+                                      │
+                                      └──→ passages.ts (fold → trim → select)
 ```
 
 ---
@@ -421,10 +492,12 @@ McpServer (index.ts)
 ## Code Organization Summary
 
 **Single Responsibility:**
-- `index.ts`: Tool registration and MCP protocol
+- `server.ts`: Tool registration, descriptions and the response envelope
+- `index.ts` / `http.ts`: stdio and Streamable HTTP entry points
 - `api.ts`: REST API integration and data transformation
-- `paribhasha.ts`: Local lexicon management
-- `agentset.ts`: Semantic search integration
+- `paribhasha.ts`: Local lexicon management and match ranking
+- `agentset.ts`: Semantic retrieval (over-fetch, filter, paginate)
+- `passages.ts`: Chunk merging, sentence trimming and source diversity
 - `config.ts`: Configuration loading and validation
 
 **Type Safety:**
@@ -434,13 +507,14 @@ McpServer (index.ts)
 
 **Performance:**
 - Paribhasha cached in memory after first load
-- Simple substring search (O(n) but acceptable for ~1000s of terms)
+- Linear scan over ~2,800 lexicon entries, ranked rather than filtered
+- Semantic search over-fetches 4x and folds down; one Agentset call per request
 - No persistent storage needed
 
 **Usability:**
-- 6 focused tools with clear purposes
+- 6 focused tools whose descriptions say when to call them
 - Descriptive parameter names and help text
-- Consistent response format (JSON or formatted text)
-- Graceful error handling
+- One response envelope across all tools (compact JSON, `count` + `results`)
+- Graceful error handling: `{"error": ...}` with `isError`
 - Semantic search enhances discoverability
 
