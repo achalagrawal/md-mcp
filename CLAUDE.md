@@ -151,7 +151,18 @@ interface AgentsetConfig {
 - `topK`: Number of passages to return (1-100, default 10)
 - `page`: Window into the ranking; page 2 returns the next topK passages
 - `bookIds`: Comma-separated book IDs, applied as an Agentset metadata filter
-- `rerank`: Whether to rerank by relevance (default true)
+- `rerank`: Whether to rerank by relevance (default true). Agentset returns the
+  reranker's verdict as `rerankScore` and leaves `score` as the vector
+  similarity, so `semantic.ts` has to rank by the former; ranking by `score`
+  silently undoes the reranking.
+
+**Books the index lacks** (146, 147, 149–152 as of December 2026) are named in
+the reply's `not_searched` when a search is scoped to them, found by probing the
+index rather than from a list. The field is not called `note` because Dhee adds
+a `note` of its own to some replies.
+
+**Book ids are checked in `server.ts`** (`checkScope()`), for both searches: an
+id that names no book is an error listing the real ones.
 
 **Two indexes exist, and the env vars pick one.** The first holds 5 books, with
 `page_no` and string book ids. The full one, loaded by `md-agentset`, holds 12,
@@ -201,14 +212,24 @@ interface ParibhashaEntry {
 }
 ```
 
-**Search Mechanism:** matches are ranked exact → prefix → whole word →
-substring, and only the closest are expanded. Expanding every substring match
-made a common stem ruinous: "jeevan" hits 25 entries (sahjeevan, jeevan chakra,
+**Spelling (`src/spelling.ts`):** terms and queries are compared by key, so
+सम्बन्ध finds संबंध and vishwas finds vishvas. The Devanagari key must fold as
+exact search does (`convex/spelling.test.ts` checks it). Romanized words under
+four letters are compared strictly: Dhee looks up the words of a person's
+message, and "fall" must not come back as फल.
+
+**Search Mechanism:** matches are ranked exact → other spelling → same
+consonants → prefix → whole word → substring, and only the closest are expanded.
+Expanding every substring match made a common stem ruinous: "jeevan" hits 25 entries (sahjeevan, jeevan chakra,
 madhyastha jeevan…), which cost 5,341 characters before this ranking existed.
 Everything below the closest match is named as `"देवनागरी (hinglish)"` so the
 agent can drill down for the price of one line. A query with no exact hit
 expands its single closest match, so a near miss still returns a definition
-rather than costing a step. `exactOnly` drops the related list entirely.
+rather than costing a step. A spelling that fits two terms returns both, with
+`exact: false`. A single word that matches nothing gets the nearest spellings by
+name in `related`, never a definition; a phrase gets nothing, because Dhee
+splits phrases itself and only does so on an empty answer. `exactOnly` drops the
+related list entirely.
 
 ### `/Users/achal/Code/md-mcp/paribhasha.json` - Lexicon Data
 **Role:** Bundled philosophical terminology database
@@ -487,8 +508,10 @@ McpServer (server.ts)
 - `server.ts`: Tool registration, descriptions and the response envelope
 - `index.ts` / `http.ts`: stdio and Streamable HTTP entry points
 - `api.ts`: reads the books from Dhee's Convex
-- `paribhasha.ts`: Local lexicon management and match ranking
-- `agentset.ts`: Semantic retrieval (over-fetch, filter, paginate)
+- `paribhasha.ts`: Loads the lexicon for the Node server
+- `lexicon.ts` / `spelling.ts`: Match ranking, and one key per word however spelled
+- `agentset.ts`: The Agentset client for the Node server
+- `semantic.ts`: Semantic retrieval (over-fetch, filter, rank, paginate)
 - `passages.ts`: Chunk merging, sentence trimming and source diversity
 - `config.ts`: Configuration loading and validation
 

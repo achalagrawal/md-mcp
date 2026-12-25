@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z, type ZodRawShape } from "zod";
 import type { LookupResult } from "./lexicon.js";
-import type { SearchOptions, SearchOutcome } from "./semantic.js";
+import { readBookIds, type SearchOptions, type SearchOutcome } from "./semantic.js";
 
 import type { McpServer as McpServerType } from "@modelcontextprotocol/sdk/server/mcp.js";
 
@@ -91,6 +91,60 @@ function replyError(action: string, error: unknown): ToolReply {
     ],
     isError: true,
   };
+}
+
+type BookTitles = Map<number, string>;
+
+/** Titles by id. Empty when the list can't be had, which proves nothing. */
+async function bookTitles(backend: Backend): Promise<BookTitles> {
+  try {
+    const { text, isError } = await backend.books();
+    if (isError) return new Map();
+    const { results = [] } = JSON.parse(text) as {
+      results?: Array<{ id: number; title: string }>;
+    };
+    return new Map(results.map((book) => [book.id, book.title]));
+  } catch {
+    return new Map();
+  }
+}
+
+/**
+ * Refuses a book_ids that names no book. Passing over a bad id answers another
+ * question than the one asked: the whole library's, or nothing at all.
+ */
+async function checkScope(backend: Backend, bookIds?: string): Promise<BookTitles> {
+  const { ids, junk } = readBookIds(bookIds);
+  if (ids.length === 0 && junk.length === 0) return new Map();
+  const titles = await bookTitles(backend);
+  const unknown = titles.size === 0 ? [] : ids.filter((id) => !titles.has(id)).map(String);
+  const bad = [...junk, ...unknown];
+  if (bad.length > 0) {
+    const books = [...titles].map(([id, title]) => `${id} (${title})`).join(", ");
+    throw new Error(
+      `book_ids takes ids from list_books, separated by commas; not a book: ${bad.join(", ")}.` +
+        (books ? ` The books are: ${books}.` : ""),
+    );
+  }
+  return titles;
+}
+
+function notIndexedNote(ids: number[], titles: BookTitles): string {
+  const books = ids.map((id) => (titles.has(id) ? `${id} (${titles.get(id)})` : `${id}`));
+  return (
+    `semantic_search does not cover these books yet: ${books.join(", ")}. ` +
+    "This does not mean they say nothing on the subject: use lexical_search_books or get_book_page for them."
+  );
+}
+
+/** Two of the books have no chapter list; an empty one looks like a failure. */
+function withTocNote(answer: CorpusReply): CorpusReply {
+  if (answer.isError) return answer;
+  const envelope = JSON.parse(answer.text) as { count?: number };
+  if (envelope.count !== 0) return answer;
+  const note =
+    "This book has no table of contents. Find a topic with lexical_search_books, or read on from page 1 with get_book_page.";
+  return { ...answer, text: JSON.stringify({ ...envelope, note }) };
 }
 
 export function createServer(
@@ -183,7 +237,7 @@ export function createServer(
     },
     async ({ book_id }) => {
       try {
-        return replyFrom(await backend.toc({ book_id }));
+        return replyFrom(withTocNote(await backend.toc({ book_id })));
       } catch (error) {
         return replyError("fetch table of contents", error);
       }
@@ -219,6 +273,7 @@ export function createServer(
     },
     async ({ query, book_ids, page }) => {
       try {
+        await checkScope(backend, book_ids);
         return replyFrom(await backend.search({ q: query, book_ids, page }));
       } catch (error) {
         return replyError("search books", error);
@@ -232,9 +287,10 @@ export function createServer(
     "Get the Madhyasth Darshan definition of a term from its paribhasha (lexicon). Call this " +
       "whenever a term of the darshan appears and its precise sense matters — before explaining it, " +
       "translating it, or reasoning from it — because these terms are defined far more narrowly than " +
-      "their everyday Hindi meaning. Accepts Devanagari or romanized Hinglish. Returns the matching " +
-      "definition plus the names of related terms, which can be passed straight back for a follow-up " +
-      "lookup. This is a dictionary, not a search: use semantic_search to find where a term is " +
+      "their everyday Hindi meaning. Accepts Devanagari or romanized Hinglish, in any common " +
+      "spelling. Returns the matching definition plus the names of related terms, which can be passed " +
+      "straight back for a follow-up lookup. exact is false when the definition is of a similar term " +
+      "rather than yours; with no results, related names the terms spelled most like it. This is a dictionary, not a search: use semantic_search to find where a term is " +
       "discussed in the books.",
     {
       word: z
@@ -247,7 +303,7 @@ export function createServer(
         .optional()
         .default(false)
         .describe(
-          "Return only exact matches, omitting the list of related terms (default: false)",
+          "Return only the term itself, in any spelling, omitting the list of related terms (default: false)",
         ),
     },
     async ({ word, exact_only }) => {
@@ -313,6 +369,7 @@ export function createServer(
     },
     async ({ query, topK, page, book_ids, rerank }) => {
       try {
+        const titles = await checkScope(backend, book_ids);
         const outcome = await backend.semantic(query, {
           topK,
           rerank,
@@ -323,6 +380,9 @@ export function createServer(
           query,
           page: outcome.page,
           has_more: outcome.has_more,
+          ...(outcome.not_indexed.length > 0
+            ? { not_searched: notIndexedNote(outcome.not_indexed, titles) }
+            : {}),
           results: outcome.passages,
         });
       } catch (error) {
