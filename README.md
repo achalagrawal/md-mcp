@@ -35,7 +35,7 @@ client needs a single parser:
 
 Errors come back as `{"error": "..."}` with `isError` set. Results that refer to
 the books always carry `book_id` and `page_no` for citation and for
-`get_book_page`; front matter, which the backend numbers -1, -2, -3, is marked
+`get_book_page`; front matter, which is numbered -1, -2, -3, is marked
 `is_front_matter`.
 
 The responses are consumed by LLM agents, which replay every byte on each
@@ -57,7 +57,7 @@ pnpm run build
 
 Then point your MCP client at `node build/index.js`, or install the package and use the `madhyasth` command.
 
-Only `semantic_search` needs Agentset credentials (`AGENTSET_API_KEY`, `AGENTSET_NAMESPACE_ID` from [agentset.ai](https://agentset.ai)); the other tools use the public Madhyasth Darshan API.
+Only `semantic_search` needs Agentset credentials (`AGENTSET_API_KEY`, `AGENTSET_NAMESPACE_ID` from [agentset.ai](https://agentset.ai)); the other tools need no credentials.
 
 ### Remote (Streamable HTTP) — Docker
 
@@ -87,7 +87,7 @@ pnpm run test       # build + run the unit tests
 - `src/server.ts` — `createServer()`: registers the 6 tools (shared by both transports)
 - `src/index.ts` — stdio entry point (local/Claude Desktop)
 - `src/http.ts` — Streamable HTTP entry point (remote/connector)
-- `src/api.ts` — Madhyasth Darshan REST API client (`https://db.madhyasth.org/api/v1`)
+- `src/api.ts` — reads the books from Dhee's copy on Convex (`CORPUS_URL` overrides where)
 - `src/agentset.ts` — Agentset semantic search (over-fetch, then fold and select)
 - `src/passages.ts` — merging, sentence trimming and source diversity for retrieved chunks
 - `src/paribhasha.ts` — bundled lexicon lookup (`paribhasha.json`)
