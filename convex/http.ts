@@ -26,7 +26,12 @@ function withCors(response: Response): Response {
 
 /** Stateless, like the Node server: a fresh server and transport per request. */
 const mcp = httpAction(async (ctx, request) => {
-  const { ok, retryAfter } = await limiter.limit(ctx, "calls");
+  // A count that can't be kept must not cost anyone their answer. This doesn't
+  // open the door to a flood: a refusal writes nothing, so it can't collide.
+  const { ok, retryAfter } = await limiter.limit(ctx, "calls").catch((error) => {
+    console.error("Could not count a call against the limit", error);
+    return { ok: true, retryAfter: undefined };
+  });
   if (!ok) {
     return withCors(
       Response.json(
