@@ -58,15 +58,18 @@ function loadEnvFileSafe(): Record<string, string> {
   }
 }
 
-const DEFAULT_API_BASE_URL = "https://db.madhyasth.org/api/v1";
+const DEFAULT_CORPUS_URL = "https://glorious-toad-530.convex.site/corpus";
 
 /**
- * Base URL of the Madhyasth Darshan REST API.
- * Overridable via API_BASE_URL (process.env or bundled .env).
+ * Where the books are served from: Dhee's Convex deployment.
+ * Overridable via CORPUS_URL (process.env or bundled .env), for example to test
+ * against a local backend. API_BASE_URL, which named the old book server, is no
+ * longer read, so a leftover value for it does no harm.
  */
-export function getApiBaseUrl(): string {
+export function getCorpusUrl(): string {
   const fileEnv = loadEnvFileSafe();
-  return process.env.API_BASE_URL ?? fileEnv.API_BASE_URL ?? DEFAULT_API_BASE_URL;
+  const url = process.env.CORPUS_URL ?? fileEnv.CORPUS_URL ?? DEFAULT_CORPUS_URL;
+  return url.replace(/\/+$/, "");
 }
 
 /**

@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Purpose
 
-**md-mcp** is an MCP (Model Context Protocol) server that provides programmatic access to the Madhyasth Darshan library and knowledge base. It acts as a bridge between Claude AI and the Madhyasth Darshan REST API, exposing book content, full-text search, semantic search, and lexicon definitions as callable tools.
+**md-mcp** is an MCP (Model Context Protocol) server that provides programmatic access to the Madhyasth Darshan library and knowledge base. It acts as a bridge between Claude AI and Dhee's copy of the Madhyasth Darshan books, exposing book content, full-text search, semantic search, and lexicon definitions as callable tools.
 
 The project is designed for integration with Claude via the Model Context Protocol, allowing Claude to:
 - Browse and read published books from the Madhyasth Darshan collection
@@ -99,36 +99,22 @@ The MCP server follows a clean, four-layered architecture:
 - Permissive CORS + OPTIONS preflight for browser-based MCP clients
 - Deployed via Docker (see `Dockerfile`) behind an HTTPS proxy (Coolify)
 
-### `/Users/achal/Code/md-mcp/src/api.ts` - External API Integration
-**Role:** Client for the JV Adhyaan REST API with response transformation
+### `/Users/achal/Code/md-mcp/src/api.ts` - The Books
+**Role:** Reads the books from Dhee's copy on Convex
 
-**Key Responsibilities:**
-- Manages API endpoint: `https://db.madhyasth.org/api/v1`
-- Type-safe interface definitions (Full and simplified versions)
-- Generic `fetchApi<T>()` helper for HTTP requests
-- Response transformation: strips unnecessary fields for Claude
+The old book server, `db.madhyasth.org`, stopped answering on 2026-12-05. Dhee
+keeps its own copy and serves it read-only (dhee-app, `convex/corpusHttp.ts`),
+already in this server's response envelope. `fetchCorpus()` therefore passes
+bodies through untouched, marks an envelope with `error` as a tool error, and
+throws on anything that isn't an envelope.
 
-**Interface Patterns:**
-- `*Full` interfaces: Complete API response structures
-- Regular interfaces: Simplified for Claude consumption (removes images, HTML, metadata)
+**Routes:** `/books`, `/toc?book_id`, `/page?book_id&page_no`,
+`/search?q&page&book_ids`, under `CORPUS_URL` (defaults to Dhee production).
 
-**API Endpoints Used:**
-- `GET /books/` - List all books
-- `GET /books/{bookId}/pages/{pageNo}/` - Get specific page
-- `GET /books/{bookId}/toc/` - Get table of contents
-- `GET /search/?q={query}&highlight=false&book_ids={ids}` - Search with filters
+To change what these tools return, change the envelope in dhee-app's
+`convex/corpus.ts`; Dhee's own tools read the same one.
 
-**Transformation Examples:**
-- `BookPageResponseFull` → `BookPageResponse` (removes html_content, tables, images; flattens to book_id/book_title/page_no/content)
-- `SearchResultFull` → `SearchResult` (removes hard_pageno and the per-result `query` echo)
-- `TocEntryFull` → `TocEntry` (removes database row id, parent pointer and sort order)
-
-**Snippet handling:** the backend ignores `highlight=false` and returns
-`<span class="highlight">` markup regardless. `stripHighlights()` removes it and
-returns `match_offsets` into the plain text instead — LLM consumers cannot use
-the markup and pay for it on every replay of the conversation.
-
-**Front matter:** the backend numbers front matter -1, -2, -3. Any result
+**Front matter:** it is numbered -1, -2, -3. Any result
 carrying a negative `page_no` is flagged `is_front_matter` so the agent does not
 cite "page -2" as a printed page. The negative values themselves are preserved:
 `get_book_page` accepts them.
@@ -166,6 +152,12 @@ interface AgentsetConfig {
 - `page`: Window into the ranking; page 2 returns the next topK passages
 - `bookIds`: Comma-separated book IDs, applied as an Agentset metadata filter
 - `rerank`: Whether to rerank by relevance (default true)
+
+**Two indexes exist, and the env vars pick one.** The first holds 5 books, with
+`page_no` and string book ids. The full one, loaded by `md-agentset`, holds 12,
+with `page_number` and numeric book ids. `pageOf()` and `searchInBooks()` read
+either. A chunk without a page is dropped silently, so check coverage by book
+after changing the index.
 
 **Retrieval shape:** the knowledge base holds one Agentset document per book
 page, chunked to ~1024 characters with overlap, and some pages were ingested
@@ -261,7 +253,7 @@ rather than costing a step. `exactOnly` drops the related list entirely.
 - **Root:** Source from ./src directory
 
 ### `/Users/achal/Code/md-mcp/api.md` - Backend API Documentation
-**Role:** Reference documentation for the Madhyasth Darshan REST API
+**Role:** Reference documentation for the old Madhyasth Darshan REST API (offline since 2026-12-05, no longer used)
 
 **Includes:**
 - Complete endpoint specifications
@@ -367,9 +359,9 @@ Server is executable via `#!/usr/bin/env node` shebang
 - **typescript** (v5.9.3) - TypeScript compiler
 
 ### External Services
-- **Madhyasth Darshan REST API** - `https://db.madhyasth.org/api/v1`
-  - Django-based REST API backend
-  - Provides books, pages, search, TOC
+- **Dhee's Convex deployment** - `CORPUS_URL`
+  - Dhee's own copy of the books
+  - Provides books, pages, exact search, TOC
   - Public read access (no authentication required)
 
 - **Agentset Knowledge Base** - `https://agentset.ai`
@@ -473,7 +465,7 @@ StdioServerTransport (index.ts) / StreamableHTTPServerTransport (http.ts)
 McpServer (server.ts)
     ├── listBooks()
     ├── getBookPage()         ──┐
-    ├── getBookToc()          ──┤──→ api.ts (fetchApi) ──→ Madhyasth REST API
+    ├── getBookToc()          ──┤──→ api.ts (fetchCorpus) ──→ Dhee's Convex
     ├── searchBooks()         ──┘
     │
     ├── lookupWord()          ──→ paribhasha.ts (loadParibhasha) ──→ paribhasha.json
@@ -494,7 +486,7 @@ McpServer (server.ts)
 **Single Responsibility:**
 - `server.ts`: Tool registration, descriptions and the response envelope
 - `index.ts` / `http.ts`: stdio and Streamable HTTP entry points
-- `api.ts`: REST API integration and data transformation
+- `api.ts`: reads the books from Dhee's Convex
 - `paribhasha.ts`: Local lexicon management and match ranking
 - `agentset.ts`: Semantic retrieval (over-fetch, filter, paginate)
 - `passages.ts`: Chunk merging, sentence trimming and source diversity

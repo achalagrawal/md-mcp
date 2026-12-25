@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { listBooks, getBookPage, getBookToc, searchBooks } from "./api.js";
+import { type CorpusReply, fetchCorpus } from "./api.js";
 import { lookupWord } from "./paribhasha.js";
 import { searchKnowledgeBase } from "./agentset.js";
 
@@ -29,6 +29,14 @@ function reply(payload: Envelope) {
         text: JSON.stringify(count === undefined ? payload : { count, ...payload }),
       },
     ],
+  };
+}
+
+/** The books service already answers in this envelope, so it goes out as is. */
+function replyFrom({ text, isError }: CorpusReply) {
+  return {
+    content: [{ type: "text" as const, text }],
+    ...(isError ? { isError: true } : {}),
   };
 }
 
@@ -61,7 +69,7 @@ export function createServer(): McpServerType {
     {},
     async () => {
       try {
-        return reply({ results: await listBooks() });
+        return replyFrom(await fetchCorpus("books"));
       } catch (error) {
         return replyError("list books", error);
       }
@@ -88,8 +96,7 @@ export function createServer(): McpServerType {
     },
     async ({ book_id, page_no }) => {
       try {
-        const { has_next, has_previous, ...page } = await getBookPage(book_id, page_no);
-        return reply({ has_next, has_previous, results: [page] });
+        return replyFrom(await fetchCorpus("page", { book_id, page_no }));
       } catch (error) {
         return replyError("fetch book page", error);
       }
@@ -108,7 +115,7 @@ export function createServer(): McpServerType {
     },
     async ({ book_id }) => {
       try {
-        return reply({ book_id, results: await getBookToc(book_id) });
+        return replyFrom(await fetchCorpus("toc", { book_id }));
       } catch (error) {
         return replyError("fetch table of contents", error);
       }
@@ -123,7 +130,9 @@ export function createServer(): McpServerType {
       "need how often or in which books a term is used, or you are tracing a quotation. Matches " +
       "characters, not meaning, so query in Devanagari — an English query will not match the Hindi " +
       "text. For a question about an idea rather than a word, use semantic_search instead. " +
-      "Returns snippets with match offsets, ten per page; scope with book_ids and walk results with page.",
+      "Common spelling variants count as the same word (संबंध / सम्बन्ध). Several words match where they " +
+      "occur close together, exact phrases first. Returns snippets, ten per page; scope with book_ids " +
+      "and walk results with page. total_is_minimum marks a word too common to count in full.",
     {
       query: z.string().describe("Exact word or phrase to find, in Devanagari"),
       book_ids: z
@@ -142,15 +151,7 @@ export function createServer(): McpServerType {
     },
     async ({ query, book_ids, page }) => {
       try {
-        const results = await searchBooks(query, book_ids, page);
-        return reply({
-          query,
-          total_matches: results.count,
-          page: results.current_page,
-          total_pages: results.total_pages,
-          has_more: results.has_next,
-          results: results.results,
-        });
+        return replyFrom(await fetchCorpus("search", { q: query, book_ids, page }));
       } catch (error) {
         return replyError("search books", error);
       }

@@ -74,12 +74,39 @@ function initializeAgentset(): void {
   tenantId = config.tenantId;
 }
 
-function parseBookIds(bookIds?: string): string[] {
-  if (!bookIds) return [];
-  return bookIds
+/** Book ids from a comma-separated list; anything that isn't one is ignored. */
+export function parseBookIds(bookIds?: string): number[] {
+  return (bookIds ?? "")
     .split(",")
     .map((id) => id.trim())
-    .filter((id) => id.length > 0);
+    .filter((id) => /^\d+$/.test(id))
+    .map(Number);
+}
+
+/**
+ * The page a chunk came from. The full index calls it page_number (that is what
+ * md-agentset writes); the first, five-book index called it page_no. Reading
+ * only the old name dropped every passage of the full index without a word.
+ */
+export function pageOf(metadata: Record<string, unknown>): string {
+  return String(metadata.page_no ?? metadata.page_number ?? "");
+}
+
+/**
+ * Run a search, scoped to books if any are given.
+ *
+ * The full index stores book ids as numbers and the five-book one as strings.
+ * Numbers find nothing in the string index, and strings are an error in the
+ * number index, so numbers go first and strings only when they find nothing.
+ */
+export async function searchInBooks<T>(
+  ids: number[],
+  search: (filter?: Record<string, unknown>) => Promise<T[]>,
+): Promise<T[]> {
+  if (ids.length === 0) return search();
+  const byNumber = await search({ book_id: { $in: ids } });
+  if (byNumber.length > 0) return byNumber;
+  return search({ book_id: { $in: ids.map(String) } }).catch(() => []);
 }
 
 /**
@@ -107,14 +134,14 @@ export async function searchKnowledgeBase(
   );
 
   const ids = parseBookIds(bookIds);
-  const filter = ids.length > 0 ? { book_id: { $in: ids } } : undefined;
-
   const namespace = agentsetInstance.namespace(namespaceId);
-  const results = await namespace.search(
-    query,
-    { topK: candidates, rerank, ...(filter ? { filter } : {}) },
-    tenantId ? { tenantId } : undefined,
-  );
+  const search = (filter?: Record<string, unknown>) =>
+    namespace.search(
+      query,
+      { topK: candidates, rerank, ...(filter ? { filter } : {}) },
+      tenantId ? { tenantId } : undefined,
+    );
+  const results = await searchInBooks(ids, search);
 
   const chunks: RawChunk[] = results
     .map((item) => {
@@ -125,7 +152,7 @@ export async function searchKnowledgeBase(
         text: item.text ?? "",
         bookId: String(metadata.book_id ?? ""),
         bookTitle: String(metadata.book_title ?? ""),
-        pageNo: String(metadata.page_no ?? ""),
+        pageNo: pageOf(metadata),
         sequence: Number(metadata.sequence_number ?? 0),
       };
     })
