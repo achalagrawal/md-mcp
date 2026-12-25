@@ -8,8 +8,10 @@ The server is hosted as a remote MCP server. Any Claude user (Pro, Max, Team, or
 
 1. Go to [claude.ai](https://claude.ai) → **Settings** → **Connectors**
 2. Click **Add custom connector**
-3. Enter the URL: `https://md-mcp.achal.xyz/mcp`
+3. Enter the URL: `https://mcp.dhee.app/mcp`
 4. No authentication is required — just save.
+
+The earlier address, `https://md-mcp.achal.xyz/mcp`, forwards here (see `old-link/`).
 
 Once added, the connector is available in the Claude mobile and desktop apps on the same account. Enable it in a chat and ask Claude about Madhyasth Darshan — it can browse books, look up definitions, and search the knowledge base.
 

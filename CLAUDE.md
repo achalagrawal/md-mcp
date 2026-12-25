@@ -90,14 +90,14 @@ The MCP server follows a clean, four-layered architecture:
 **Role:** Local/Claude Desktop entry point — connects the shared server to StdioServerTransport
 
 ### `/Users/achal/Code/md-mcp/src/http.ts` - Streamable HTTP Entry Point
-**Role:** Remote entry point for the hosted connector (`https://md-mcp.achal.xyz/mcp`)
+**Role:** Streamable HTTP entry point for self-hosting. The hosted connector (`https://mcp.dhee.app/mcp`) runs on Convex instead, from `convex/http.ts`; the earlier address, `md-mcp.achal.xyz`, forwards to it (`old-link/`)
 
 **Key Responsibilities:**
 - Node http server on port 3000 (`MCP_HTTP_PORT` env var overrides)
 - Stateless StreamableHTTPServerTransport — a fresh server+transport per request
 - `/mcp` endpoint for MCP traffic, `/health` for health checks
 - Permissive CORS + OPTIONS preflight for browser-based MCP clients
-- Deployed via Docker (see `Dockerfile`) behind an HTTPS proxy (Coolify)
+- Runs in Docker (see `Dockerfile`) behind any HTTPS proxy
 
 ### `/Users/achal/Code/md-mcp/src/api.ts` - The Books
 **Role:** Reads the books from Dhee's copy on Convex
