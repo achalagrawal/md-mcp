@@ -110,6 +110,45 @@ describe("the MCP endpoint", () => {
     );
     const { json } = await call(t, "semantic_search", { query: "truth" });
     expect(json.results).toMatchObject([{ book_id: 138, page_no: 1 }]);
+    expect(json).not.toHaveProperty("not_searched");
+  });
+
+  test("refuses a book that isn't there, in both searches", async () => {
+    const t = setup();
+    await loadBooks(t);
+    const index = vi.fn();
+    vi.stubGlobal("fetch", index);
+    for (const tool of ["semantic_search", "lexical_search_books"]) {
+      for (const book_ids of ["abc", "999", "138,999"]) {
+        const refused = await call(t, tool, { query: "सत्य", book_ids });
+        expect(refused.isError).toBe(true);
+        expect(refused.json.error).toContain("138 (किताब)");
+      }
+    }
+    expect(index).not.toHaveBeenCalled();
+    expect((await call(t, "lexical_search_books", { query: "सत्य", book_ids: "138" })).json.count).toBe(1);
+  });
+
+  test("says when a book can't be searched by meaning, or has no contents", async () => {
+    const t = setup();
+    await loadBooks(t);
+    await t.run((ctx) =>
+      ctx.db.insert("corpusBooks", {
+        bookId: 151,
+        title: "पाठमाला",
+        author: "लेखक",
+        category: "resources",
+        totalPages: 1,
+        lastPage: 1,
+        toc: [],
+      }),
+    );
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [] })));
+    const { json } = await call(t, "semantic_search", { query: "truth", book_ids: "151" });
+    expect(json.count).toBe(0);
+    expect(json.not_searched).toContain("151 (पाठमाला)");
+    expect((await call(t, "get_book_toc", { book_id: 151 })).json.note).toContain("no table of contents");
+    expect((await call(t, "get_book_toc", { book_id: 138 })).json).not.toHaveProperty("note");
   });
 });
 

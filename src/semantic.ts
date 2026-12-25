@@ -13,7 +13,10 @@ import {
 /** One hit from the index, as Agentset returns it. */
 export interface IndexHit {
   id: string;
+  /** Closeness of the vectors. */
   score: number;
+  /** The reranker's verdict, on its own scale; there only when it was asked. */
+  rerankScore?: number;
   text?: string;
   metadata?: unknown;
 }
@@ -44,6 +47,8 @@ export interface SearchOutcome {
   has_more: boolean;
   /** Chunks retrieved from the vector store before folding and selection. */
   candidates_examined: number;
+  /** Books asked for that the index does not hold. */
+  not_indexed: number[];
 }
 
 /**
@@ -57,13 +62,22 @@ const OVERSAMPLE = 4;
 const MAX_CANDIDATES = 100;
 const MIN_CANDIDATES = 20;
 
-/** Book ids from a comma-separated list; anything that isn't one is ignored. */
-export function parseBookIds(bookIds?: string): number[] {
-  return (bookIds ?? "")
+/** The entries of a comma-separated list, split into book ids and the rest. */
+export function readBookIds(bookIds?: string): { ids: number[]; junk: string[] } {
+  const entries = (bookIds ?? "")
     .split(",")
     .map((id) => id.trim())
-    .filter((id) => /^\d+$/.test(id))
-    .map(Number);
+    .filter((id) => id !== "");
+  const isId = (id: string) => /^\d+$/.test(id);
+  return {
+    ids: [...new Set(entries.filter(isId).map(Number))],
+    junk: entries.filter((id) => !isId(id)),
+  };
+}
+
+/** Just the ids. The tools have refused anything else by the time this runs. */
+export function parseBookIds(bookIds?: string): number[] {
+  return readBookIds(bookIds).ids;
 }
 
 /**
@@ -93,6 +107,30 @@ export async function searchInBooks<T>(
 }
 
 /**
+ * Which of the books asked for the index does not hold.
+ *
+ * An index always returns its nearest chunks, however far, so a scoped search
+ * that finds nothing means the book isn't there. When only some of the books
+ * turned up, the others may just have ranked low, so each is asked for alone.
+ */
+async function booksNotIndexed(
+  ids: number[],
+  found: IndexHit[],
+  probe: (id: number) => Promise<IndexHit[]>,
+): Promise<number[]> {
+  if (found.length === 0) return ids;
+  const seen = new Set(
+    found.map((hit) => Number((hit.metadata as { book_id?: unknown } | undefined)?.book_id)),
+  );
+  const unseen = ids.filter((id) => !seen.has(id));
+  const held = await Promise.all(
+    // A failed probe proves nothing, and must not cost the search its results.
+    unseen.map((id) => probe(id).then((hits) => hits.length > 0, () => true)),
+  );
+  return unseen.filter((_, i) => !held[i]);
+}
+
+/**
  * Search the knowledge base and return one passage per distinct book page.
  *
  * Retrieval over-fetches, folds every chunk of a page into a single passage,
@@ -115,13 +153,19 @@ export async function searchPassages(
   const search = (filter?: Record<string, unknown>) =>
     request(query, { topK: candidates, rerank, ...(filter ? { filter } : {}) });
   const results = await searchInBooks(ids, search);
+  const notIndexed = await booksNotIndexed(ids, results, (id) =>
+    searchInBooks([id], (filter) => request(query, { topK: 1, rerank: false, filter })),
+  );
+
+  // The two scores are on different scales, so it is one or the other for all.
+  const reranked = results.every((item) => item.rerankScore !== undefined);
 
   const chunks: RawChunk[] = results
     .map((item) => {
       const metadata = (item.metadata ?? {}) as Record<string, unknown>;
       return {
         id: item.id,
-        score: item.score,
+        score: reranked ? item.rerankScore! : item.score,
         text: item.text ?? "",
         bookId: String(metadata.book_id ?? ""),
         bookTitle: String(metadata.book_title ?? ""),
@@ -152,5 +196,6 @@ export async function searchPassages(
     page,
     has_more: folded.length > page * topK,
     candidates_examined: chunks.length,
+    not_indexed: notIndexed,
   };
 }
