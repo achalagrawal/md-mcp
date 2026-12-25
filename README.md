@@ -74,6 +74,29 @@ The server runs in Streamable HTTP mode on port 3000 (`/mcp` endpoint, `/health`
 
 Credentials are injected at runtime via environment variables — no secrets are baked into the image. Deploy behind any HTTPS reverse proxy (Coolify, Caddy, Traefik, etc.); Claude custom connectors require HTTPS.
 
+### Convex
+
+The same tools also run on Convex (`convex/`), with the books, the lexicon and a
+log of tool calls in a project of their own. It holds nothing about Dhee's users.
+
+```bash
+npx convex dev                                  # run it locally
+npx convex import --replace corpus.zip          # load the books (built in dhee-app)
+npx convex env set AGENTSET_API_KEY             # then AGENTSET_NAMESPACE_ID
+pnpm run test:convex && pnpm run typecheck:convex
+```
+
+**What is logged:** the tool, the search text, the books it was limited to, how
+many results came back and which came first, how long it took, and the kind of
+client. Emails, links and long numbers are taken out. No address, account or raw
+User-Agent is kept, and entries are deleted after 90 days. Connecting clients
+are told that searches are kept.
+
+A client that sends `X-Mcp-Private: 1` is counted without any text. Dhee must
+send it, because its searches are people's own words and its privacy policy
+says incognito chats aren't kept. Don't point an address Dhee uses at this
+server until it does.
+
 ### Development
 
 ```bash

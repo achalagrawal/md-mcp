@@ -1,4 +1,5 @@
 import { getCorpusUrl } from "./config.js";
+import type { CorpusReply } from "./server.js";
 
 /**
  * The books, read from Dhee's copy on Convex.
@@ -12,13 +13,6 @@ import { getCorpusUrl } from "./config.js";
 
 /** Long enough for a cold start, short enough for an agent to move on. */
 const TIMEOUT_MS = 10_000;
-
-export interface CorpusReply {
-  /** The JSON envelope, untouched. */
-  text: string;
-  /** True for a request that named something that doesn't exist. */
-  isError: boolean;
-}
 
 export async function fetchCorpus(
   route: "books" | "toc" | "page" | "search",
