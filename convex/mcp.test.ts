@@ -196,11 +196,26 @@ test("past the limit it says to slow down, and then recovers", async () => {
     vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
     const t = setup();
     const status = async () => (await post(t, "tools/list", {})).status;
-    for (let i = 0; i < 300; i++) expect(await status()).toBe(200);
-    expect(await status()).toBe(429);
+    // The count is split at random, so the first refusal can come a little
+    // early, but never late.
+    let allowed = 0;
+    while (allowed <= 300 && (await status()) === 200) allowed++;
+    expect(allowed).toBeGreaterThan(250);
+    expect(allowed).toBeLessThanOrEqual(300);
     vi.setSystemTime(new Date("2026-01-01T00:00:10Z"));
     expect(await status()).toBe(200);
   } finally {
     vi.useRealTimers();
+  }
+});
+
+test("answers even when the limit can't be counted", async () => {
+  const complaint = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const t = convexTest(schema, modules); // no rate limiter, so counting throws
+    expect((await call(t, "lookup_paribhasha", { word: "jeevan" })).json.exact).toBe(true);
+    expect(complaint).toHaveBeenCalledWith(expect.stringContaining("against the limit"), expect.anything());
+  } finally {
+    complaint.mockRestore();
   }
 });
