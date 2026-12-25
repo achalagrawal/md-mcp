@@ -1,8 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { z } from "zod";
-import { type CorpusReply, fetchCorpus } from "./api.js";
-import { lookupWord } from "./paribhasha.js";
-import { searchKnowledgeBase } from "./agentset.js";
+import { z, type ZodRawShape } from "zod";
+import type { LookupResult } from "./lexicon.js";
+import type { SearchOptions, SearchOutcome } from "./semantic.js";
 
 import type { McpServer as McpServerType } from "@modelcontextprotocol/sdk/server/mcp.js";
 
@@ -20,7 +19,15 @@ import type { McpServer as McpServerType } from "@modelcontextprotocol/sdk/serve
  */
 type Envelope = Record<string, unknown> & { results?: unknown[] };
 
-function reply(payload: Envelope) {
+interface ToolReply {
+  [key: string]: unknown;
+  content: Array<{ type: "text"; text: string }>;
+  isError?: boolean;
+}
+
+const asText = (value: unknown) => (value == null ? undefined : String(value));
+
+function reply(payload: Envelope): ToolReply {
   const count = payload.results?.length;
   return {
     content: [
@@ -32,15 +39,48 @@ function reply(payload: Envelope) {
   };
 }
 
+/** A reply from the books, already in the envelope. */
+export interface CorpusReply {
+  text: string;
+  isError: boolean;
+}
+
+/** Where the answers come from: Node over HTTP, or Convex from its own tables. */
+export interface Backend {
+  books(): Promise<CorpusReply>;
+  toc(args: { book_id: number }): Promise<CorpusReply>;
+  page(args: { book_id: number; page_no: number }): Promise<CorpusReply>;
+  search(args: { q: string; page: number; book_ids?: string }): Promise<CorpusReply>;
+  lookup(word: string, options: { exactOnly: boolean }): Promise<LookupResult>;
+  semantic(query: string, options: SearchOptions): Promise<SearchOutcome>;
+}
+
+/** One tool call, as told to `onCall` once it has been answered. */
+export interface ToolCall {
+  tool: string;
+  query?: string;
+  bookIds?: string;
+  /** The reply's envelope, parsed. */
+  reply: unknown;
+  ok: boolean;
+  ms: number;
+}
+
+/** Sent to clients of a server that keeps a log, so nobody is logged unawares. */
+const INSTRUCTIONS =
+  "The Madhyasth Darshan books, searchable by meaning and by exact word, with the darshan's own " +
+  "definitions. Search queries are kept for 90 days to improve the search, so phrase them around the " +
+  "idea and leave out names and personal details.";
+
 /** The books service already answers in this envelope, so it goes out as is. */
-function replyFrom({ text, isError }: CorpusReply) {
+function replyFrom({ text, isError }: CorpusReply): ToolReply {
   return {
     content: [{ type: "text" as const, text }],
     ...(isError ? { isError: true } : {}),
   };
 }
 
-function replyError(action: string, error: unknown) {
+function replyError(action: string, error: unknown): ToolReply {
   const message = error instanceof Error ? error.message : String(error);
   return {
     content: [
@@ -53,14 +93,42 @@ function replyError(action: string, error: unknown) {
   };
 }
 
-export function createServer(): McpServerType {
-  const server = new McpServer({
-    name: "madhyasth-darshan",
-    version: "1.0.0",
-  });
+export function createServer(
+  backend: Backend,
+  { onCall }: { onCall?: (call: ToolCall) => Promise<void> } = {},
+): McpServerType {
+  const server = new McpServer(
+    { name: "madhyasth-darshan", version: "2.0.0" },
+    onCall ? { instructions: INSTRUCTIONS } : {},
+  );
+
+  /** Registers a tool, reporting each call to `onCall` before it is answered. */
+  const tool = <Args extends ZodRawShape>(
+    name: string,
+    description: string,
+    shape: Args,
+    run: (args: z.infer<z.ZodObject<Args>>) => Promise<ToolReply>,
+  ) => {
+    server.registerTool(name, { description, inputSchema: shape }, (async (
+      args: z.infer<z.ZodObject<Args>>,
+    ) => {
+      const started = Date.now();
+      const answer = await run(args);
+      const { query, word, book_ids, book_id } = args as Record<string, unknown>;
+      await onCall?.({
+        tool: name,
+        query: asText(query ?? word),
+        bookIds: asText(book_ids ?? book_id),
+        reply: JSON.parse(answer.content[0].text),
+        ok: answer.isError !== true,
+        ms: Date.now() - started,
+      });
+      return answer;
+    }) as never);
+  };
 
   // Tool 1: list_books - Get all published books
-  server.tool(
+  tool(
     "list_books",
     "List every book in the Madhyasth Darshan library with its id, title, author and page count. " +
       "Call this when you need a book_id to scope a search to particular books, when the user asks " +
@@ -69,7 +137,7 @@ export function createServer(): McpServerType {
     {},
     async () => {
       try {
-        return replyFrom(await fetchCorpus("books"));
+        return replyFrom(await backend.books());
       } catch (error) {
         return replyError("list books", error);
       }
@@ -77,7 +145,7 @@ export function createServer(): McpServerType {
   );
 
   // Tool 2: get_book_page - Get a specific page from a book
-  server.tool(
+  tool(
     "get_book_page",
     "Read one full page of a book. Call this after a search when you need more than the returned " +
       "passage — the argument continuing past it, or the surrounding context of a quotation — and " +
@@ -96,7 +164,7 @@ export function createServer(): McpServerType {
     },
     async ({ book_id, page_no }) => {
       try {
-        return replyFrom(await fetchCorpus("page", { book_id, page_no }));
+        return replyFrom(await backend.page({ book_id, page_no }));
       } catch (error) {
         return replyError("fetch book page", error);
       }
@@ -104,7 +172,7 @@ export function createServer(): McpServerType {
   );
 
   // Tool 3: get_book_toc - Get table of contents for a book
-  server.tool(
+  tool(
     "get_book_toc",
     "Get one book's chapter structure with the page each chapter starts on. Call this to find " +
       "where a topic is treated before reading pages, to answer questions about how a book is " +
@@ -115,7 +183,7 @@ export function createServer(): McpServerType {
     },
     async ({ book_id }) => {
       try {
-        return replyFrom(await fetchCorpus("toc", { book_id }));
+        return replyFrom(await backend.toc({ book_id }));
       } catch (error) {
         return replyError("fetch table of contents", error);
       }
@@ -123,7 +191,7 @@ export function createServer(): McpServerType {
   );
 
   // Tool 4: lexical_search_books - Full-text search across book content
-  server.tool(
+  tool(
     "lexical_search_books",
     "Find literal occurrences of a word or phrase across the books. Call this when the wording " +
       "itself is the point: the user names a specific term and wants to see where it appears, you " +
@@ -134,7 +202,7 @@ export function createServer(): McpServerType {
       "occur close together, exact phrases first. Returns snippets, ten per page; scope with book_ids " +
       "and walk results with page. total_is_minimum marks a word too common to count in full.",
     {
-      query: z.string().describe("Exact word or phrase to find, in Devanagari"),
+      query: z.string().max(500).describe("Exact word or phrase to find, in Devanagari"),
       book_ids: z
         .string()
         .optional()
@@ -151,7 +219,7 @@ export function createServer(): McpServerType {
     },
     async ({ query, book_ids, page }) => {
       try {
-        return replyFrom(await fetchCorpus("search", { q: query, book_ids, page }));
+        return replyFrom(await backend.search({ q: query, book_ids, page }));
       } catch (error) {
         return replyError("search books", error);
       }
@@ -159,7 +227,7 @@ export function createServer(): McpServerType {
   );
 
   // Tool 5: lookup_paribhasha - Lookup word definitions
-  server.tool(
+  tool(
     "lookup_paribhasha",
     "Get the Madhyasth Darshan definition of a term from its paribhasha (lexicon). Call this " +
       "whenever a term of the darshan appears and its precise sense matters — before explaining it, " +
@@ -184,7 +252,7 @@ export function createServer(): McpServerType {
     },
     async ({ word, exact_only }) => {
       try {
-        const result = await lookupWord(word, { exactOnly: exact_only });
+        const result = await backend.lookup(word, { exactOnly: exact_only });
         return reply({
           query: word,
           exact: result.exact,
@@ -199,7 +267,7 @@ export function createServer(): McpServerType {
   );
 
   // Tool 6: semantic_search - Semantic search in knowledge base using Agentset
-  server.tool(
+  tool(
     "semantic_search",
     "Find passages about an idea, question or theme across the Madhyasth Darshan texts. This is " +
       "the search to reach for on a study question — what the darshan says about a concept, how it " +
@@ -211,6 +279,7 @@ export function createServer(): McpServerType {
     {
       query: z
         .string()
+        .max(1000)
         .describe("The question or theme to search for; English or Hindi both work"),
       topK: z
         .number()
@@ -244,7 +313,7 @@ export function createServer(): McpServerType {
     },
     async ({ query, topK, page, book_ids, rerank }) => {
       try {
-        const outcome = await searchKnowledgeBase(query, {
+        const outcome = await backend.semantic(query, {
           topK,
           rerank,
           page,
@@ -264,6 +333,3 @@ export function createServer(): McpServerType {
 
   return server;
 }
-
-// Singleton retained for the stdio entry point.
-export const server = createServer();

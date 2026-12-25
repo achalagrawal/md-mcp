@@ -6,3 +6,5 @@ build
 .git
 .gitignore
 *.md
+.convex
+convex

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { createServer as createHttpServer, IncomingMessage, ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { nodeBackend } from "./node-backend.js";
 import { createServer } from "./server.js";
 
 const PORT = Number(process.env.MCP_HTTP_PORT ?? 3000);
@@ -27,7 +28,7 @@ function collectBody(req: IncomingMessage): Promise<unknown> {
 }
 
 async function handleMcp(req: IncomingMessage, res: ServerResponse, body: unknown) {
-  const mcpServer = createServer();
+  const mcpServer = createServer(nodeBackend);
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
   });

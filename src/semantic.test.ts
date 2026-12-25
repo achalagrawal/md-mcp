@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { pageOf, parseBookIds, searchInBooks } from "./agentset.js";
+import { pageOf, parseBookIds, searchInBooks } from "./semantic.js";
 
 test("the page is read under either index's name for it", () => {
   assert.equal(pageOf({ page_no: "63" }), "63");
