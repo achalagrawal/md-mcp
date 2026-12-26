@@ -10,6 +10,7 @@ import {
   romanKeyOf,
   romanSkeleton,
   sameKey,
+  uninflected,
 } from "./spelling.js";
 
 export interface ParibhashaEntry {
@@ -30,6 +31,8 @@ export interface LookupResult {
   related: string[];
   /** Related terms beyond the cap, not listed. */
   related_omitted: number;
+  /** For a phrase that matched nothing: the terms among its words, by name. */
+  word_terms?: string[];
   /** True when the term itself was found, in this spelling or another. */
   exact: boolean;
 }
@@ -43,11 +46,19 @@ function normalize(value: string): string {
 const EXACT = 0;
 /** The same term in another spelling: सम्बन्ध for संबंध, vishwas for vishvas. */
 const VARIANT = 1;
+/** The term in its plural or oblique form: मूल्यों for मूल्य. */
+const INFLECTED = 2;
 /** The same consonants with other a's between them; probably the term. */
-const LOOSE = 2;
-const PREFIX = 3;
-const WORD = 4;
-const SUBSTRING = 5;
+const LOOSE = 3;
+const PREFIX = 4;
+const WORD = 5;
+/** Too few consonants to be sure of: kamana is कामना, but kl is कला and काल. */
+const SHORT_LOOSE = 6;
+/** Inside a longer word, which may mean the opposite: संग्रह in असंग्रह. */
+const SUBSTRING = 7;
+
+/** Ranks past this are named in `related` and never defined. */
+const LAST_DEFINED = WORD;
 
 /** A term, or a query, in the forms it is compared by. */
 interface Keyed {
@@ -55,6 +66,8 @@ interface Keyed {
   /** Spelling keys, words apart. */
   keys: string[];
   skeleton: string;
+  /** For a query: the keys it may be an inflection of. */
+  bases: string[];
 }
 
 const joined = (key: string) => key.replace(/ /g, "");
@@ -64,6 +77,7 @@ function keyEntry(entry: ParibhashaEntry): Keyed {
     literal: [normalize(entry.hindi), normalize(entry.hinglish)],
     keys: [devanagariKey(entry.hindi), romanKeyOf(entry.hinglish, entry.hindi)],
     skeleton: joined(romanSkeleton(entry.hinglish)),
+    bases: [],
   };
 }
 
@@ -85,15 +99,19 @@ const isDevanagari = (term: string) => /[\u0900-\u097f]/.test(term);
 
 function keyQuery(term: string): Keyed {
   const devanagari = isDevanagari(term);
+  const key = devanagari ? devanagariKey(term) : romanKey(term);
   return {
     literal: [normalize(term)],
-    keys: [devanagari ? devanagariKey(term) : romanKey(term)],
+    keys: [key],
     skeleton: devanagari ? "" : joined(romanSkeleton(term)),
+    bases: devanagari ? uninflected(key) : [],
   };
 }
 
-/** Below this a skeleton says too little: kl is both कला and काल. */
+/** Below this a skeleton says too little to define a term by. */
 const MIN_SKELETON = 4;
+/** Below this it says too little even to name one. */
+const MIN_SHORT_SKELETON = 3;
 
 /** How closely an entry matches the query; lower is closer. */
 function matchRank(entry: Keyed, query: Keyed): number | null {
@@ -102,12 +120,13 @@ function matchRank(entry: Keyed, query: Keyed): number | null {
 
   if (entry.literal.includes(literal)) return EXACT;
   if (entry.keys.some((k) => sameKey(key, k))) return VARIANT;
-  if (query.skeleton.length >= MIN_SKELETON && entry.skeleton === query.skeleton) {
-    return LOOSE;
-  }
+  if (query.bases.some((base) => sameKey(base, entry.keys[0]))) return INFLECTED;
+  const alike = entry.skeleton === query.skeleton;
+  if (alike && query.skeleton.length >= MIN_SKELETON) return LOOSE;
   if (entry.keys.some((k) => k.startsWith(`${key} `))) return PREFIX;
   // "madhyastha jeevan" should rank above "sahjeevan" for the query "jeevan".
   if (entry.keys.some((k) => k.split(" ").includes(key))) return WORD;
+  if (alike && query.skeleton.length >= MIN_SHORT_SKELETON) return SHORT_LOOSE;
   if (entry.keys.some((k) => k.includes(key))) return SUBSTRING;
   return null;
 }
@@ -134,6 +153,17 @@ function nearestTo(data: ParibhashaData, query: Keyed): ParibhashaEntry[] {
     .sort((a, b) => a.distance - b.distance || a.entry.hindi.length - b.entry.hindi.length)
     .slice(0, MAX_NEAREST)
     .map(({ entry }) => entry);
+}
+
+/** The terms among a phrase's words, named so they can be looked up. */
+function termsIn(data: ParibhashaData, phrase: string): string[] {
+  const words = phrase.split(/[\s,;:।/-]+/).filter((word) => word !== "");
+  if (words.length < 2) return [];
+  return [
+    ...new Set(
+      words.flatMap((word) => lookupIn(data, word, { exactOnly: true }).entries.map(nameOf)),
+    ),
+  ];
 }
 
 const nameOf = (entry: ParibhashaEntry) => `${entry.hindi} (${entry.hinglish})`;
@@ -179,8 +209,16 @@ export function lookupIn(
   // A term spelled another way is still that term, unless the spelling fits two:
   // mana could be मन or मानना, so both are returned and neither is called exact.
   const closest = ranked[0]?.rank;
-  const same = ranked.filter((r) => r.rank === closest && r.rank <= VARIANT);
-  const exact = closest === EXACT || same.length === 1;
+  const same = ranked.filter((r) => r.rank === closest && r.rank <= INFLECTED);
+  // Romanized, a final a may be there for nothing (nyaya) or stand for ा:
+  // janana could be जनन, but is as likely जानना.
+  const [key] = query.keys;
+  const doubtful =
+    closest === VARIANT &&
+    !isDevanagari(searchTerm) &&
+    !same.some(({ entry }) => joined(romanKeyOf(entry.hinglish, entry.hindi)) === joined(key)) &&
+    ranked.some((r) => (r.rank === LOOSE || r.rank === SHORT_LOOSE) && /ा$/.test(r.entry.hindi));
+  const exact = closest === EXACT || (same.length === 1 && !doubtful);
 
   if (exactOnly) {
     return {
@@ -193,18 +231,22 @@ export function lookupIn(
 
   // Named, not defined: a guess at the spelling must not pass for the meaning.
   if (ranked.length === 0) {
+    const words = termsIn(data, searchTerm);
     return {
       entries: [],
       related: nearestTo(data, query).map(nameOf),
       related_omitted: 0,
+      ...(words.length > 0 ? { word_terms: words } : {}),
       exact: false,
     };
   }
 
   // With an exact hit, that entry is the answer. Without one, the single
   // closest entry is expanded so a near-miss query still returns a definition
-  // rather than costing the agent another step.
-  const expanded = same.length > 0 ? same : ranked.slice(0, 1);
+  // rather than costing the agent another step — unless it is only a longer
+  // word with this one inside, or a guess.
+  const expanded =
+    same.length > 0 ? same : closest <= LAST_DEFINED ? ranked.slice(0, 1) : [];
 
   const rest = ranked.slice(expanded.length);
 

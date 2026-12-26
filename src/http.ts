@@ -45,7 +45,7 @@ async function handleMcp(req: IncomingMessage, res: ServerResponse, body: unknow
 // Permissive CORS so browser-based MCP clients (e.g. MCP Inspector) can connect.
 function setCorsHeaders(res: ServerResponse) {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
   res.setHeader(
     "Access-Control-Allow-Headers",
     "Content-Type, Accept, Authorization, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID",
@@ -76,8 +76,20 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse) {
     return;
   }
 
-  const body = req.method === "POST" ? await collectBody(req) : undefined;
-  await handleMcp(req, res, body);
+  // No sessions to end and nothing to push, so a GET would wait for nothing.
+  if (req.method !== "POST") {
+    res.writeHead(405, { "Content-Type": "application/json", Allow: "POST, OPTIONS" });
+    res.end(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32000, message: "Method not allowed; send a POST." },
+      }),
+    );
+    return;
+  }
+
+  await handleMcp(req, res, await collectBody(req));
 }
 
 function main() {

@@ -34,10 +34,15 @@ export interface Passage {
   chunks: number;
   /** True when the passage begins at the page's first chunk (a real boundary). */
   headIsPageStart: boolean;
+  /** The chunks themselves, best first, to find the passage again on its page. */
+  sources: string[];
 }
 
 /** Devanagari danda and double danda, plus Latin sentence enders. */
 const sentenceEndPattern = () => /[।॥]|[.?!](?=\s|$)/g;
+
+/** The most a passage may hold before its edges are completed. */
+const MAX_CHARS = 1800;
 
 /** Marker inserted where two chunks of a page do not actually adjoin. */
 const GAP = " […] ";
@@ -144,7 +149,7 @@ export function trimToSentenceBoundaries(
  * that share an overlap are stitched on it; anything left is joined with a gap
  * marker so the agent is never shown two fragments as if they were continuous.
  */
-export function mergePageChunks(chunks: RawChunk[], maxChars = 1800): Passage {
+export function mergePageChunks(chunks: RawChunk[], maxChars = MAX_CHARS): Passage {
   const sorted = [...chunks].sort((a, b) => a.sequence - b.sequence);
 
   const kept: string[] = [];
@@ -176,6 +181,7 @@ export function mergePageChunks(chunks: RawChunk[], maxChars = 1800): Passage {
     score: Math.max(...sorted.map((c) => c.score)),
     chunks: sorted.length,
     headIsPageStart: sorted[0]?.sequence === 0 && clamped.startsAtHead,
+    sources: [...sorted].sort((a, b) => b.score - a.score).map((c) => c.text),
   };
 }
 
@@ -254,4 +260,122 @@ export function selectDiverse(
   }
 
   return selected.sort((a, b) => b.score - a.score).slice(0, limit);
+}
+
+/** How far an edge may be moved out to reach the end of a sentence. */
+const MAX_REACH = 400;
+/** Chunks closer than this are one passage: the text between costs little. */
+const MAX_BRIDGE = 200;
+/** A passage shorter than this is widened: a line on its own says too little. */
+const MIN_CHARS = 300;
+
+type Span = { start: number; end: number };
+
+const ANSWER = /^\s*उत्तर\s*[:-]/;
+
+/**
+ * The passage as it stands on its page, in whole sentences.
+ *
+ * A chunk begins and ends mid-sentence, and what it cuts off is often what was
+ * asked for: "सुख :- …" just before a passage about सुख. With the page at hand
+ * the edges are moved out to whole sentences instead of trimmed in, and "[…]"
+ * is left only where text is really missing. A question in a transcript is
+ * carried into its answer. Null when the chunks aren't on the page as given.
+ */
+export function completeFromPage(sources: string[], pageText: string): string | null {
+  const page = normalizeWhitespace(pageText);
+  const spans: Span[] = [];
+  for (const source of sources) {
+    const text = normalizeWhitespace(source);
+    const start = text === "" ? -1 : page.indexOf(text);
+    if (start !== -1) spans.push({ start, end: start + text.length });
+  }
+  if (spans.length === 0) return null;
+
+  // Best chunk first, so what doesn't fit is what matched least.
+  let regions: Span[] = [];
+  for (const span of spans) {
+    const merged = join([...regions, span], MAX_BRIDGE);
+    const length = merged.reduce((sum, r) => sum + r.end - r.start, 0);
+    if (regions.length === 0 || length <= MAX_CHARS) regions = merged;
+  }
+
+  // A closing quote or bracket belongs to the sentence it closes.
+  const ends = [...page.matchAll(/[।॥]["'’”)\]]*|[.?!]["'’”)\]]*(?=\s|$)/g)].map(
+    (m) => m.index + m[0].length,
+  );
+  regions = join(regions.map((region) => complete(page, ends, region)), 1);
+  return regions
+    .map(({ start, end }) => {
+      const text = page.slice(start, end).trim();
+      const opens = start === 0 || ends.includes(start);
+      const closes = ends.includes(end);
+      return `${opens ? "" : "… "}${text}${closes ? "" : " …"}`;
+    })
+    .join(GAP);
+}
+
+/** Spans in order, with those that touch or nearly touch made one. */
+function join(spans: Span[], within: number): Span[] {
+  const out: Span[] = [];
+  for (const span of [...spans].sort((a, b) => a.start - b.start)) {
+    const last = out.at(-1);
+    if (last && span.start - last.end <= within) last.end = Math.max(last.end, span.end);
+    else out.push({ ...span });
+  }
+  return out;
+}
+
+/** A span with its edges moved out to sentence ends, or to words if too far. */
+function complete(page: string, ends: number[], { start, end }: Span): Span {
+  const endAfter = (from: number) => ends.find((e) => e >= from) ?? page.length;
+  const startBefore = (from: number) => ends.filter((e) => e <= from).at(-1) ?? 0;
+
+  const reach = (from: number) => {
+    const to = endAfter(from);
+    if (to - from <= MAX_REACH) return to;
+    const space = page.indexOf(" ", from);
+    return space === -1 ? page.length : space;
+  };
+
+  // A chunk may start with the space, or the stray mark, after a sentence.
+  const back = startBefore(start);
+  start = start - back <= MAX_REACH ? back : page.lastIndexOf(" ", start) + 1;
+  end = reach(end);
+  if (ANSWER.test(page.slice(end))) end = reach(Math.min(page.length, end + MAX_REACH));
+
+  // Forward first: what follows a line usually explains it.
+  while (end - start < MIN_CHARS && end < page.length) {
+    const next = reach(end + 1);
+    if (next - end > MAX_REACH) break;
+    end = next;
+  }
+  while (end - start < MIN_CHARS && start > 0) {
+    const previous = startBefore(start - 1);
+    if (start - previous > MAX_REACH) break;
+    start = previous;
+  }
+  return { start, end };
+}
+
+/**
+ * One page of the ranking, `size` passages long.
+ *
+ * Each page is picked from what the pages before it left over, so walking
+ * through them neither repeats a passage nor passes one by.
+ */
+export function pageOfRanking(
+  passages: Passage[],
+  size: number,
+  page: number,
+  maxPerBook: number,
+): { picked: Passage[]; more: boolean } {
+  let left = passages;
+  let picked: Passage[] = [];
+  for (let i = 0; i < page; i++) {
+    picked = selectDiverse(left, size, maxPerBook);
+    const taken = new Set(picked);
+    left = left.filter((passage) => !taken.has(passage));
+  }
+  return { picked, more: left.length > 0 };
 }

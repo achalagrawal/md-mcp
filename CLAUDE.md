@@ -119,6 +119,18 @@ carrying a negative `page_no` is flagged `is_front_matter` so the agent does not
 cite "page -2" as a printed page. The negative values themselves are preserved:
 `get_book_page` accepts them.
 
+### `/Users/achal/Code/md-mcp/src/books.ts` - Book Codes
+**Role:** The one place that says what each book is called
+
+Clients see codes (`MVD`, `SB`), so an id that slips into a reply still means
+something to a reader. The tables, the Agentset index and dhee-app all keep the
+old database numbers; `server.ts` translates at the edge, and still accepts the
+numbers. A new book goes by its number until it is given a code here.
+
+**Dhee gets numbers** (`numberedBooks`, set in `convex/http.ts` for its
+`X-Mcp-Private` calls): it passes ids from a search straight to its own page
+reader, which takes only numbers. Drop this once dhee-app takes codes.
+
 ### `/Users/achal/Code/md-mcp/src/config.ts` - Configuration Loader
 **Role:** Loads Agentset credentials from .env file
 
@@ -149,8 +161,8 @@ interface AgentsetConfig {
 
 **Search Options:**
 - `topK`: Number of passages to return (1-100, default 10)
-- `page`: Window into the ranking; page 2 returns the next topK passages
-- `bookIds`: Comma-separated book IDs, applied as an Agentset metadata filter
+- `page`: Window into the ranking; page 2 is picked from what page 1 left over
+- `books`: Book numbers, applied as an Agentset metadata filter
 - `rerank`: Whether to rerank by relevance (default true). Agentset returns the
   reranker's verdict as `rerankScore` and leaves `score` as the vector
   similarity, so `semantic.ts` has to rank by the former; ranking by `score`
@@ -173,9 +185,10 @@ after changing the index.
 
 **Retrieval shape:** the knowledge base holds one Agentset document per book
 page, chunked to ~1024 characters with overlap, and some pages were ingested
-more than once. Asking Agentset for exactly `topK` chunks therefore yields
-noticeably fewer distinct sources. `searchKnowledgeBase()` over-fetches four
-chunks per requested result and hands them to `passages.ts`.
+more than once. Every search fetches and reranks the same 100 chunks (`POOL`,
+the most Agentset gives), whatever `topK` is. Tying the pool to `topK` meant a
+search for 6 never saw nearly half of the passages that belonged in the top 6,
+and made page 2 repeat page 1.
 
 ### `/Users/achal/Code/md-mcp/src/passages.ts` - Passage Assembly
 **Role:** Turns retrieved chunks into citable passages
@@ -186,9 +199,10 @@ chunks per requested result and hands them to `passages.ts`.
 2. Drop duplicates and contained fragments; stitch adjacent chunks on their
    shared overlap, or join with `[…]` where they do not adjoin
 3. Window a merged passage to 1800 characters around its best-scoring chunk
-4. Trim each edge to a sentence boundary (Devanagari `।`/`॥`, Latin `.?!`),
-   falling back to a word boundary marked `…`. The head of a page's first chunk
-   is left alone: that edge is a page boundary, not a chunk cut
+4. Complete each edge to a sentence end from the page's own text
+   (`completeFromPage`), since a chunk often cuts off the very definition that
+   was asked for. The Node server doesn't fetch the pages, so it trims the edges
+   to sentence or word boundaries instead (`trimToSentenceBoundaries`)
 5. Select across books with a soft per-book cap that backfills, so `topK`
    distinct sources come back rather than `topK` chunks
 
@@ -215,12 +229,15 @@ interface ParibhashaEntry {
 
 **Spelling (`src/spelling.ts`):** terms and queries are compared by key, so
 सम्बन्ध finds संबंध and vishwas finds vishvas. The Devanagari key must fold as
-exact search does (`convex/spelling.test.ts` checks it). Romanized words under
+exact search does (`convex/spelling.test.ts` checks it). Devanagari plurals and
+oblique forms are taken back to the term (मूल्यों to मूल्य). Romanized words under
 four letters are compared strictly: Dhee looks up the words of a person's
 message, and "fall" must not come back as फल.
 
-**Search Mechanism:** matches are ranked exact → other spelling → same
-consonants → prefix → whole word → substring, and only the closest are expanded.
+**Search Mechanism:** matches are ranked exact → other spelling → inflected →
+same consonants → prefix → whole word → three-consonant match → substring, and
+only the closest are expanded. The last two are named and never defined: संग्रह
+sits inside असंग्रह, its opposite.
 Expanding every substring match made a common stem ruinous: "jeevan" hits 25 entries (sahjeevan, jeevan chakra,
 madhyastha jeevan…), which cost 5,341 characters before this ranking existed.
 Everything below the closest match is named as `"देवनागरी (hinglish)"` so the
@@ -228,8 +245,9 @@ agent can drill down for the price of one line. A query with no exact hit
 expands its single closest match, so a near miss still returns a definition
 rather than costing a step. A spelling that fits two terms returns both, with
 `exact: false`. A single word that matches nothing gets the nearest spellings by
-name in `related`, never a definition; a phrase gets nothing, because Dhee
-splits phrases itself and only does so on an empty answer. `exactOnly` drops the
+name in `related`, never a definition; a phrase leaves `related`
+empty, because Dhee splits phrases itself and only does so on an empty answer,
+and has the terms among its words named in `word_terms`. `exactOnly` drops the
 related list entirely.
 
 ### `/Users/achal/Code/md-mcp/paribhasha.json` - Lexicon Data
@@ -512,8 +530,9 @@ McpServer (server.ts)
 - `paribhasha.ts`: Loads the lexicon for the Node server
 - `lexicon.ts` / `spelling.ts`: Match ranking, and one key per word however spelled
 - `agentset.ts`: The Agentset client for the Node server
-- `semantic.ts`: Semantic retrieval (over-fetch, filter, rank, paginate)
+- `semantic.ts`: Semantic retrieval (fetch the pool, filter, rank, paginate)
 - `passages.ts`: Chunk merging, sentence trimming and source diversity
+- `books.ts`: Book codes
 - `config.ts`: Configuration loading and validation
 
 **Type Safety:**
@@ -524,7 +543,7 @@ McpServer (server.ts)
 **Performance:**
 - Paribhasha cached in memory after first load
 - Linear scan over ~2,800 lexicon entries, ranked rather than filtered
-- Semantic search over-fetches 4x and folds down; one Agentset call per request
+- Semantic search ranks a fixed pool of 100 chunks; one Agentset call per request
 - No persistent storage needed
 
 **Usability:**

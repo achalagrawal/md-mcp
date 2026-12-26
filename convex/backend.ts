@@ -1,7 +1,7 @@
 import type { FunctionReturnType } from "convex/server";
 import lexicon from "../paribhasha.json";
 import { lookupIn, type ParibhashaData } from "../src/lexicon";
-import { type IndexHit, parseBookIds, searchPassages } from "../src/semantic";
+import { type IndexHit, searchPassages } from "../src/semantic";
 import type { Backend, CorpusReply } from "../src/server";
 import { internal } from "./_generated/api";
 import type { ActionCtx } from "./_generated/server";
@@ -54,18 +54,18 @@ export function convexBackend(ctx: ActionCtx): Backend {
           pageNo: page_no,
         }),
       ),
-    search: async ({ q, page, book_ids }) => {
-      const ids = parseBookIds(book_ids);
-      return reply(
+    search: async ({ q, page, books }) =>
+      reply(
         await ctx.runQuery(internal.corpus.exactSearch, {
           query: q,
           page,
-          bookIds: ids.length > 0 ? ids : undefined,
+          bookIds: books.length > 0 ? books : undefined,
         }),
-      );
-    },
+      ),
     lookup: async (word, options) =>
       lookupIn(lexicon as ParibhashaData, word, options),
-    semantic: (query, options) => searchPassages(query, options, searchIndex),
+    semantic: (query, options) => searchPassages(query, options, searchIndex, (pages) =>
+        ctx.runQuery(internal.corpus.pageTexts, { pages }),
+      ),
   };
 }
