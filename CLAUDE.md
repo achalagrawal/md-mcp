@@ -156,7 +156,8 @@ interface AgentsetConfig {
   similarity, so `semantic.ts` has to rank by the former; ranking by `score`
   silently undoes the reranking.
 
-**Books the index lacks** (146, 147, 149–152 as of December 2026) are named in
+**Books the index lacks** (सहअस्तित्ववाद - एक परिचय, मूल तत्व अवलोकन and
+प्रारंभिक पाठमाला - भाग 1 as of December 2026) are named in
 the reply's `not_searched` when a search is scoped to them, found by probing the
 index rather than from a list. The field is not called `note` because Dhee adds
 a `note` of its own to some replies.
@@ -165,7 +166,7 @@ a `note` of its own to some replies.
 id that names no book is an error listing the real ones.
 
 **Two indexes exist, and the env vars pick one.** The first holds 5 books, with
-`page_no` and string book ids. The full one, loaded by `md-agentset`, holds 12,
+`page_no` and string book ids. The full one, loaded by `md-agentset`, holds 15,
 with `page_number` and numeric book ids. `pageOf()` and `searchInBooks()` read
 either. A chunk without a page is dropped silently, so check coverage by book
 after changing the index.
