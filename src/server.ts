@@ -81,15 +81,13 @@ const LOG_NOTICE =
   " Search queries are kept for 90 days to improve the search, so phrase them around the idea and " +
   "leave out names and personal details.";
 
-type IdOf = (book: number) => string | number;
-
 /** The books service answers in this envelope already, but with book numbers. */
-function replyFrom({ text, isError }: CorpusReply, idOf: IdOf): ToolReply {
+function replyFrom({ text, isError }: CorpusReply): ToolReply {
   const envelope = JSON.parse(text) as Record<string, unknown>;
   const named = (row: Record<string, unknown>): Record<string, unknown> => ({
     ...row,
-    ...(typeof row.id === "number" ? { id: idOf(row.id) } : {}),
-    ...(typeof row.book_id === "number" ? { book_id: idOf(row.book_id) } : {}),
+    ...(typeof row.id === "number" ? { id: codeOf(row.id) } : {}),
+    ...(typeof row.book_id === "number" ? { book_id: codeOf(row.book_id) } : {}),
   });
   const payload = named(envelope);
   if (Array.isArray(envelope.results)) payload.results = envelope.results.map(named);
@@ -128,10 +126,10 @@ async function bookTitles(backend: Backend): Promise<BookTitles> {
   }
 }
 
-const listed = (titles: BookTitles, idOf: IdOf) =>
+const listed = (titles: BookTitles) =>
   titles.size === 0
     ? ""
-    : ` The books are: ${[...titles].map(([id, title]) => `${idOf(id)} (${title})`).join(", ")}.`;
+    : ` The books are: ${[...titles].map(([id, title]) => `${codeOf(id)} (${title})`).join(", ")}.`;
 
 /**
  * Refuses a book_ids that names no book. Passing over a bad id answers another
@@ -139,7 +137,6 @@ const listed = (titles: BookTitles, idOf: IdOf) =>
  */
 async function checkScope(
   backend: Backend,
-  idOf: IdOf,
   bookIds?: string,
 ): Promise<{ books: number[]; titles: BookTitles }> {
   if (bookIds === undefined) return { books: [], titles: new Map() };
@@ -151,7 +148,7 @@ async function checkScope(
     const problem = bad.length > 0 ? `not a book: ${bad.join(", ")}` : "none was given";
     throw new Error(
       `book_ids takes ids from list_books, separated by commas; ${problem}. ` +
-        `Leave it out to search every book.${listed(titles, idOf)}`,
+        `Leave it out to search every book.${listed(titles)}`,
     );
   }
   return { books, titles };
@@ -164,7 +161,6 @@ const LEXICON_PAGE =
 /** Asks one book for something, and says which books there are if it isn't one. */
 async function askBook(
   backend: Backend,
-  idOf: IdOf,
   id: string,
   ask: (book: number) => Promise<CorpusReply>,
 ): Promise<CorpusReply> {
@@ -175,14 +171,14 @@ async function askBook(
   if (answer && (titles.size === 0 || titles.has(book!))) return answer;
   return {
     text: JSON.stringify({
-      error: `There is no book ${id}. A book_id comes from list_books or a search result.${listed(titles, idOf)}${LEXICON_PAGE}`,
+      error: `There is no book ${id}. A book_id comes from list_books or a search result.${listed(titles)}${LEXICON_PAGE}`,
     }),
     isError: true,
   };
 }
 
-function notIndexedNote(ids: number[], titles: BookTitles, idOf: IdOf): string {
-  const books = ids.map((id) => (titles.has(id) ? `${idOf(id)} (${titles.get(id)})` : `${idOf(id)}`));
+function notIndexedNote(ids: number[], titles: BookTitles): string {
+  const books = ids.map((id) => (titles.has(id) ? `${codeOf(id)} (${titles.get(id)})` : codeOf(id)));
   return (
     `semantic_search does not cover these books yet: ${books.join(", ")}. ` +
     "This does not mean they say nothing on the subject: use lexical_search_books or get_book_page for them."
@@ -239,20 +235,12 @@ const whole = (min?: number, max?: number) => {
 
 export function createServer(
   backend: Backend,
-  {
-    onCall,
-    numberedBooks = false,
-  }: {
-    onCall?: (call: ToolCall) => Promise<void>;
-    /** Give books by number, for a client that can't take codes yet. */
-    numberedBooks?: boolean;
-  } = {},
+  { onCall }: { onCall?: (call: ToolCall) => Promise<void> } = {},
 ): McpServerType {
   const server = new McpServer(
     { name: "madhyasth-darshan", version: "2.1.0" },
     { instructions: onCall ? INSTRUCTIONS + LOG_NOTICE : INSTRUCTIONS },
   );
-  const idOf: IdOf = numberedBooks ? (book) => book : codeOf;
 
   /** Registers a tool, reporting each call to `onCall` before it is answered. */
   const tool = <Args extends ZodRawShape>(
@@ -294,7 +282,7 @@ export function createServer(
     {},
     async () => {
       try {
-        return replyFrom(await backend.books(), idOf);
+        return replyFrom(await backend.books());
       } catch (error) {
         return replyError("list books", error);
       }
@@ -320,8 +308,7 @@ export function createServer(
     async ({ book_id, page_no }) => {
       try {
         return replyFrom(
-          await askBook(backend, idOf, book_id, (book) => backend.page({ book_id: book, page_no })),
-          idOf,
+          await askBook(backend, book_id, (book) => backend.page({ book_id: book, page_no })),
         );
       } catch (error) {
         return replyError("fetch book page", error);
@@ -342,12 +329,11 @@ export function createServer(
     },
     async ({ book_id }) => {
       try {
-        const answer = await askBook(backend, idOf, book_id, (book) =>
+        const answer = await askBook(backend, book_id, (book) =>
           backend.toc({ book_id: book }),
         );
         return replyFrom(
           withNote(answer, ({ count }) => (count === 0 ? NO_TOC : undefined)),
-          idOf,
         );
       } catch (error) {
         return replyError("fetch table of contents", error);
@@ -378,13 +364,12 @@ export function createServer(
     },
     async ({ query, book_ids, page }) => {
       try {
-        const { books } = await checkScope(backend, idOf, book_ids);
+        const { books } = await checkScope(backend, book_ids);
         const answer = await backend.search({ q: query, books, page });
         return replyFrom(
           withNote(answer, ({ total_matches }) =>
             total_matches === 0 ? nothingFound(query) : undefined,
           ),
-          idOf,
         );
       } catch (error) {
         return replyError("search books", error);
@@ -467,7 +452,7 @@ export function createServer(
     },
     async ({ query, topK, page, book_ids, rerank }) => {
       try {
-        const { books, titles } = await checkScope(backend, idOf, book_ids);
+        const { books, titles } = await checkScope(backend, book_ids);
         const outcome = await backend.semantic(query, {
           topK,
           rerank,
@@ -479,9 +464,9 @@ export function createServer(
           page: outcome.page,
           has_more: outcome.has_more,
           ...(outcome.not_indexed.length > 0
-            ? { not_searched: notIndexedNote(outcome.not_indexed, titles, idOf) }
+            ? { not_searched: notIndexedNote(outcome.not_indexed, titles) }
             : {}),
-          results: outcome.passages.map((p) => ({ ...p, book_id: idOf(p.book_id) })),
+          results: outcome.passages.map((p) => ({ ...p, book_id: codeOf(p.book_id) })),
         });
       } catch (error) {
         return replyError("perform semantic search", error);

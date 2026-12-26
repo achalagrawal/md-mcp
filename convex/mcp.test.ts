@@ -123,7 +123,7 @@ describe("the MCP endpoint", () => {
     expect(zero.json.error).toBe("किताब has pages 1–1, and front matter -1 to -1; there is no page 0.");
   });
 
-  test("takes a book by code or number, but gives Dhee numbers", async () => {
+  test("takes a book by code or number, and gives codes", async () => {
     const t = setup();
     await loadBooks(t);
     for (const book_id of ["MVD", "mvd", 138, "138"]) {
@@ -134,10 +134,6 @@ describe("the MCP endpoint", () => {
       const { json } = await call(t, "lexical_search_books", { query: "सत्य", book_ids });
       expect(json.results[0].book_id).toBe("MVD");
     }
-    const dhee = { "X-MCP-Private": "1" };
-    const page = await call(t, "get_book_page", { book_id: 138 }, dhee);
-    expect(page.json.results[0].book_id).toBe(138);
-    expect((await call(t, "list_books", {}, dhee)).json.results[0].id).toBe(138);
     const unknown = await call(t, "get_book_page", { book_id: "XYZ" });
     expect(unknown.isError).toBe(true);
     expect(unknown.json.error).toContain("MVD (किताब)");

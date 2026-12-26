@@ -49,8 +49,6 @@ const mcp = httpAction(async (ctx, request) => {
   }
   const caller = callerOf(request.headers);
   const server = createServer(convexBackend(ctx), {
-    // Dhee, the one private client, reads pages from its own copy by number.
-    numberedBooks: caller.isPrivate,
     onCall: async (call) => {
       // A log that can't be written must not cost anyone their answer.
       await ctx

@@ -127,9 +127,9 @@ something to a reader. The tables, the Agentset index and dhee-app all keep the
 old database numbers; `server.ts` translates at the edge, and still accepts the
 numbers. A new book goes by its number until it is given a code here.
 
-**Dhee gets numbers** (`numberedBooks`, set in `convex/http.ts` for its
-`X-Mcp-Private` calls): it passes ids from a search straight to its own page
-reader, which takes only numbers. Drop this once dhee-app takes codes.
+**Dhee has the same list** (dhee-app, `convex/lib/books.ts`), because it reads
+pages from its own copy with ids that came from a search here. Give a new book
+its code there first, or Dhee won't know the code this server sends it.
 
 ### `/Users/achal/Code/md-mcp/src/config.ts` - Configuration Loader
 **Role:** Loads Agentset credentials from .env file
