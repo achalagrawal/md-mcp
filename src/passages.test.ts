@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  completeFromPage,
   foldChunksIntoPassages,
   mergePageChunks,
   overlapLength,
+  pageOfRanking,
   selectDiverse,
   trimToSentenceBoundaries,
   type Passage,
@@ -32,6 +34,7 @@ function passage(partial: Partial<Passage>): Passage {
     score: 0.5,
     chunks: 1,
     headIsPageStart: true,
+    sources: [],
     ...partial,
   };
 }
@@ -161,4 +164,62 @@ test("selection backfills past the cap rather than returning short", () => {
 test("selection returns everything available when the corpus is thin", () => {
   const passages = [passage({ book_id: 1, page_no: 1 }), passage({ book_id: 1, page_no: 2 })];
   assert.equal(selectDiverse(passages, 6, 1).length, 2);
+});
+
+const filler = "यह वाक्य केवल पृष्ठ को लम्बा करने के लिए यहाँ रखा गया है और इसका कोई विशेष अर्थ नहीं है। ";
+
+test("a sentence cut by the chunk's edge is completed from the page", () => {
+  const page = `${filler}सुख :- न्यायपूर्ण व्यवहार का फलन ही सुख है। ${filler.repeat(3)}स्नेह भी यही है।`;
+  const from = page.indexOf("व्यवहार का फलन");
+  const text = completeFromPage([page.slice(from, from + 330)], page)!;
+
+  assert.ok(text.startsWith("सुख :- न्यायपूर्ण"), text.slice(0, 40));
+  assert.ok(text.endsWith("।"), text.slice(-20));
+});
+
+test("chunks that adjoin on the page are joined without a gap", () => {
+  const page = `${filler.repeat(3)}पहला। ${filler.repeat(3)}दूसरा।`;
+  const text = completeFromPage([page.slice(0, 250), page.slice(260, 520)], page)!;
+
+  assert.ok(!text.includes("[…]"), text);
+  assert.ok(page.includes(text));
+});
+
+test("a real gap is still marked", () => {
+  const page = Array.from({ length: 40 }, (_, i) => `वाक्य ${i}: ${filler}`).join("");
+  const text = completeFromPage([page.slice(0, 340), page.slice(-340)], page)!;
+
+  assert.match(text, / \[…\] /);
+});
+
+test("a question is carried into its answer", () => {
+  const page = `प्रश्न: ${filler.repeat(3)}क्या यह सही है? उत्तर: हाँ, यह सही है। ${filler.repeat(6)}`;
+  const text = completeFromPage([page.slice(0, page.indexOf("उत्तर"))], page)!;
+
+  assert.ok(text.includes("उत्तर: हाँ, यह सही है।"), text);
+});
+
+test("a line on its own is widened, and an endless sentence is marked", () => {
+  const page = filler.repeat(10);
+  assert.ok(completeFromPage(["कोई विशेष अर्थ"], page)!.length >= 300);
+
+  const endless = Array.from({ length: 600 }, (_, i) => `शब्द${i}`).join(" ");
+  const text = completeFromPage([endless.slice(1000, 1400)], endless)!;
+  assert.ok(text.startsWith("… ") && text.endsWith(" …"), text.slice(0, 20));
+});
+
+test("a chunk that isn't on the page is left to the caller", () => {
+  assert.equal(completeFromPage(["कहीं और का पाठ"], filler), null);
+  assert.equal(completeFromPage(["कुछ"], ""), null);
+});
+
+test("pages of the ranking neither repeat a passage nor skip one", () => {
+  const all = Array.from({ length: 11 }, (_, i) =>
+    passage({ book_id: i < 7 ? 1 : i, page_no: i, score: 1 - i / 20 }),
+  );
+  const seen = [1, 2, 3].flatMap((n) => pageOfRanking(all, 4, n, 2).picked.map((p) => p.page_no));
+
+  assert.deepEqual([...seen].sort((a, b) => a - b), all.map((p) => p.page_no));
+  assert.equal(pageOfRanking(all, 4, 2, 2).more, true);
+  assert.equal(pageOfRanking(all, 4, 3, 2).more, false);
 });

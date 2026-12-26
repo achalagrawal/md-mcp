@@ -1,6 +1,7 @@
 import {
+  completeFromPage,
   foldChunksIntoPassages,
-  selectDiverse,
+  pageOfRanking,
   trimToSentenceBoundaries,
   type RawChunk,
 } from "./passages.js";
@@ -30,8 +31,14 @@ export interface SearchOptions {
   topK?: number;
   rerank?: boolean;
   page?: number;
-  bookIds?: string;
+  /** Books to keep to, by number. */
+  books?: number[];
 }
+
+/** Pages' text, in the order asked for; null for a page that isn't there. */
+export type PageTexts = (
+  pages: Array<{ bookId: number; pageNo: number }>,
+) => Promise<Array<string | null>>;
 
 export interface SearchPassage {
   book_id: number;
@@ -52,33 +59,14 @@ export interface SearchOutcome {
 }
 
 /**
- * Chunks fetched per requested result. Retrieval routinely returns several
- * chunks of the same page — and pages that were ingested twice — so asking for
- * exactly topK chunks yields noticeably fewer than topK distinct sources.
- * Over-fetching lets the fold-and-select pass below hand back a full topK.
+ * Chunks ranked by every search, whatever it asks for: the most the index
+ * gives. The reranker can only raise what it is shown, and it was shown four
+ * chunks per result, so asking for fewer results lost the best ones: at 24
+ * chunks, 44 of the 96 passages that belonged in the top six were never seen
+ * (16 questions, December 2026). One fixed pool also makes page 2 follow on
+ * from page 1. It costs about 0.7 s over 20 chunks.
  */
-const OVERSAMPLE = 4;
-/** Upper bound the Agentset search API accepts for topK. */
-const MAX_CANDIDATES = 100;
-const MIN_CANDIDATES = 20;
-
-/** The entries of a comma-separated list, split into book ids and the rest. */
-export function readBookIds(bookIds?: string): { ids: number[]; junk: string[] } {
-  const entries = (bookIds ?? "")
-    .split(",")
-    .map((id) => id.trim())
-    .filter((id) => id !== "");
-  const isId = (id: string) => /^\d+$/.test(id);
-  return {
-    ids: [...new Set(entries.filter(isId).map(Number))],
-    junk: entries.filter((id) => !isId(id)),
-  };
-}
-
-/** Just the ids. The tools have refused anything else by the time this runs. */
-export function parseBookIds(bookIds?: string): number[] {
-  return readBookIds(bookIds).ids;
-}
+const POOL = 100;
 
 /**
  * The page a chunk came from. The full index calls it page_number (that is what
@@ -133,27 +121,23 @@ async function booksNotIndexed(
 /**
  * Search the knowledge base and return one passage per distinct book page.
  *
- * Retrieval over-fetches, folds every chunk of a page into a single passage,
- * and then selects across books, so `topK` distinct sources come back rather
- * than `topK` chunks that may all belong to the same passage.
+ * Every chunk of a page is folded into a single passage, and passages are then
+ * picked across books, so `topK` distinct sources come back rather than `topK`
+ * chunks that may all belong to the same page. Given the pages' text, passages
+ * are completed from it; without, their edges are trimmed to whole sentences.
  */
 export async function searchPassages(
   query: string,
   options: SearchOptions,
   request: SearchRequest,
+  pageTexts?: PageTexts,
 ): Promise<SearchOutcome> {
-  const { topK = 10, rerank = true, page = 1, bookIds } = options;
-  const wanted = topK * page;
-  const candidates = Math.min(
-    MAX_CANDIDATES,
-    Math.max(MIN_CANDIDATES, wanted * OVERSAMPLE),
-  );
+  const { topK = 10, rerank = true, page = 1, books = [] } = options;
 
-  const ids = parseBookIds(bookIds);
   const search = (filter?: Record<string, unknown>) =>
-    request(query, { topK: candidates, rerank, ...(filter ? { filter } : {}) });
-  const results = await searchInBooks(ids, search);
-  const notIndexed = await booksNotIndexed(ids, results, (id) =>
+    request(query, { topK: POOL, rerank, ...(filter ? { filter } : {}) });
+  const results = await searchInBooks(books, search);
+  const notIndexed = await booksNotIndexed(books, results, (id) =>
     searchInBooks([id], (filter) => request(query, { topK: 1, rerank: false, filter })),
   );
 
@@ -175,26 +159,38 @@ export async function searchPassages(
     })
     .filter((chunk) => chunk.text.length > 0 && chunk.bookId && chunk.pageNo);
 
-  const folded = foldChunksIntoPassages(chunks);
-
   // One book may legitimately dominate a topic, so the cap is a preference
-  // rather than a limit: selectDiverse backfills past it when it has to.
+  // rather than a limit: the pick backfills past it when it has to.
   const maxPerBook = Math.max(2, Math.ceil(topK / 3));
-  const selected = selectDiverse(folded, wanted, maxPerBook);
-  const window = selected.slice((page - 1) * topK, page * topK);
+  const { picked, more } = pageOfRanking(
+    foldChunksIntoPassages(chunks),
+    topK,
+    page,
+    maxPerBook,
+  );
+
+  // Without the pages a passage is only less complete, so the search goes on.
+  const texts = await pageTexts?.(
+    picked.map((passage) => ({ bookId: passage.book_id, pageNo: passage.page_no })),
+  ).catch((error) => {
+    console.error("Could not read the pages to complete the passages", error);
+    return undefined;
+  });
 
   return {
-    passages: window.map((passage) => ({
+    passages: picked.map((passage, i) => ({
       book_id: passage.book_id,
       book_title: passage.book_title,
       page_no: passage.page_no,
-      text: trimToSentenceBoundaries(passage.text, {
-        headIsPageStart: passage.headIsPageStart,
-      }),
+      text:
+        completeFromPage(passage.sources, texts?.[i] ?? "") ??
+        trimToSentenceBoundaries(passage.text, {
+          headIsPageStart: passage.headIsPageStart,
+        }),
       score: Number(passage.score.toFixed(4)),
     })),
     page,
-    has_more: folded.length > page * topK,
+    has_more: more,
     candidates_examined: chunks.length,
     not_indexed: notIndexed,
   };

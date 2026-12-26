@@ -36,12 +36,41 @@ test("exact_only drops the related list", async () => {
   assert.equal(result.related.length, 0);
 });
 
-test("a near miss still returns one definition rather than nothing", async () => {
-  const result = await lookupWord("jeevan mul");
+test("a word found only inside another is named, never defined", async () => {
+  // संग्रह would otherwise be answered with असंग्रह, its opposite.
+  for (const [word, inside] of [["संग्रह", "असंग्रह"], ["ज्ञानी", "अज्ञानी"], ["jeevan mul", "जीवन मूल्य"]]) {
+    const result = await lookupWord(word);
+    assert.deepEqual(result.entries, [], word);
+    assert.equal(result.exact, false, word);
+    assert.ok(result.related.some((r) => r.startsWith(inside)), word);
+  }
+});
 
-  assert.equal(result.exact, false);
-  assert.equal(result.entries.length, 1);
-  assert.equal(result.entries[0].hinglish, "jeevan mulya");
+test("a plural or oblique form finds its term", async () => {
+  for (const [word, term] of [["मूल्यों", "मूल्य"], ["संबंधों", "संबंध"], ["सम्बन्धों", "संबंध"], ["इच्छाओं", "इच्छा"], ["शक्तियों", "शक्ति"]]) {
+    const result = await lookupWord(word, { exactOnly: true });
+    assert.deepEqual(result.entries.map((e) => e.hindi), [term], word);
+  }
+});
+
+test("a romanized spelling that could be another term says so", async () => {
+  for (const [word, other] of [["janana", "जानना"], ["manana", "मानना"]]) {
+    const result = await lookupWord(word);
+    assert.equal(result.exact, false, word);
+    assert.ok(result.related.some((r) => r.startsWith(other)), word);
+  }
+  for (const [word, term] of [["kamana", "कामना"], ["mamata", "ममता"]]) {
+    assert.ok((await lookupWord(word)).related[0].startsWith(term), word);
+  }
+  assert.equal((await lookupWord("kshamata")).entries[0].hindi, "क्षमता");
+});
+
+test("a phrase that isn't a term names the terms in it", async () => {
+  const result = await lookupWord("सार्वभौम व्यवस्था");
+
+  assert.deepEqual(result.entries, []);
+  assert.deepEqual(result.related, []);
+  assert.ok(result.word_terms?.some((t) => t.startsWith("व्यवस्था ")));
 });
 
 test("an unknown term returns empty rather than throwing", async () => {

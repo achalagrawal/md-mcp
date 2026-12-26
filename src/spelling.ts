@@ -35,30 +35,43 @@ export function devanagariKey(term: string): string {
 /** Shorter than this, one letter makes another word: बल and बाल, काल and कल. */
 const MIN_COLLAPSED = 4;
 
-function romanWord(word: string): string {
-  const spelled = word
+/** Letters written more than one way, made one. */
+const oneLetter = (word: string) =>
+  word
     .replace(/w/g, "v")
     .replace(/x/g, "ksh")
     .replace(/ph/g, "f")
     .replace(/jn|dny/g, "gy")
     .replace(/ee/g, "i")
-    .replace(/oo/g, "u")
-    .replace(/m(?=[^aeiou])/g, "n") // sambandh, sanbandh
-    .replace(/(?<=[^aeiou])ru(?=[^aeiou])/g, "ri"); // jagruti, jagriti
-  // samriddhi, samridhi; samadhaan, samadhan; ichchha, iccha
-  const collapsed = spelled.replace(/(c+h+)+/g, "ch").replace(/(.)\1+/g, "$1");
-  return collapsed.length < MIN_COLLAPSED ? spelled : collapsed;
+    .replace(/oo/g, "u");
+
+/** jagruti, jagriti */
+const oneRi = (word: string) => word.replace(/(?<=[^aeiou])ru(?=[^aeiou])/g, "ri");
+
+/** samriddhi, samridhi; samadhaan, samadhan; ichchha, iccha */
+function collapse(word: string): string {
+  const collapsed = word.replace(/(c+h+)+/g, "ch").replace(/(.)\1+/g, "$1");
+  return collapsed.length < MIN_COLLAPSED ? word : collapsed;
 }
+
+function romanWord(word: string): string {
+  // sambandh, sanbandh
+  return collapse(oneRi(oneLetter(word).replace(/m(?=[^aeiou])/g, "n")));
+}
+
+function skeletonWord(word: string): string {
+  const bare = oneLetter(word).replace(/(?<=.)a/g, "");
+  // Only before a labial is an m a half nasal here: with its a's gone,
+  // kshamata has an mt too.
+  return collapse(oneRi(bare).replace(/m(?=[bpf])/g, "n"));
+}
+
+const byWord = (term: string, key: (word: string) => string) =>
+  term.toLowerCase().replace(SEPARATORS, " ").trim().split(" ").map(key).join(" ");
 
 /** Romanized Hindi, with the common ways of writing one sound made the same. */
 export function romanKey(term: string): string {
-  return term
-    .toLowerCase()
-    .replace(SEPARATORS, " ")
-    .trim()
-    .split(" ")
-    .map(romanWord)
-    .join(" ");
+  return byWord(term, romanWord);
 }
 
 /**
@@ -88,14 +101,30 @@ export function sameKey(query: string, term: string): boolean {
 
 /**
  * The key without its inner a's, which people put in or leave out at will
- * (chetana, chetna). Loose enough to confuse कर्म and क्रम, so a match on it
- * alone is a guess.
+ * (chetana, chetna; kshamata, kshamta). Loose enough to confuse कर्म and क्रम,
+ * so a match on it alone is a guess.
  */
 export function romanSkeleton(term: string): string {
-  return romanKey(term)
-    .split(" ")
-    .map((word) => word.slice(0, 1) + word.slice(1).replace(/a/g, ""))
-    .join(" ");
+  return byWord(term, skeletonWord);
+}
+
+/** Endings of the plural and of a noun before का, में, से; longest first. */
+const INFLECTIONS: Array<[RegExp, string]> = [
+  [/(ियों|ियां)$/, "ि"],
+  [/(ियों|ियां)$/, "ी"],
+  [/(ाओं|ाएं|ायें)$/, "ा"],
+  [/(ुओं|ुएं)$/, "ु"],
+  [/ों$/, ""],
+  [/ों$/, "ा"],
+  [/ें$/, ""],
+  [/े$/, "ा"],
+];
+
+/** The keys a Devanagari key may be an inflection of: मूल्य for मूल्यों. */
+export function uninflected(key: string): string[] {
+  return INFLECTIONS.filter(([ending]) => ending.test(key)).map(([ending, base]) =>
+    key.replace(ending, base),
+  );
 }
 
 /** Edits between two strings, giving up past `limit`. */

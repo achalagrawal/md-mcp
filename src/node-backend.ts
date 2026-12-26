@@ -8,7 +8,8 @@ export const nodeBackend: Backend = {
   books: () => fetchCorpus("books"),
   toc: (args) => fetchCorpus("toc", args),
   page: (args) => fetchCorpus("page", args),
-  search: (args) => fetchCorpus("search", args),
+  search: ({ q, page, books }) =>
+    fetchCorpus("search", { q, page, book_ids: books.join(",") || undefined }),
   lookup: lookupWord,
   semantic: searchKnowledgeBase,
 };

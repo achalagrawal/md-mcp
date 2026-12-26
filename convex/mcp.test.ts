@@ -22,11 +22,12 @@ async function loadBooks(t: Harness) {
       title: "किताब",
       author: "लेखक",
       category: "darshan",
-      totalPages: 1,
+      totalPages: 2,
       lastPage: 1,
       toc: [{ title: "अध्याय", pageNo: 1, depth: 0 }],
     });
     const content = "सत्य एक है।";
+    await ctx.db.insert("corpusPages", { bookId: 138, pageNo: -1, content: "भूमिका" });
     await ctx.db.insert("corpusPages", { bookId: 138, pageNo: 1, content });
     await ctx.db.insert("corpusSearch", { bookId: 138, pageNo: 1, text: encodeText(content) });
   });
@@ -75,6 +76,10 @@ describe("the MCP endpoint", () => {
     });
     expect(body.result.instructions).toContain("90 days");
     const list = await post(t, "tools/list", {});
+    for (const tool of list.body.result.tools) {
+      expect(tool.annotations.readOnlyHint).toBe(true);
+      expect(tool.inputSchema.additionalProperties).toBe(false);
+    }
     expect(list.body.result.tools.map((tool: { name: string }) => tool.name).sort()).toEqual([
       "get_book_page",
       "get_book_toc",
@@ -88,9 +93,18 @@ describe("the MCP endpoint", () => {
   test("answers from its own tables", async () => {
     const t = setup();
     await loadBooks(t);
-    expect((await call(t, "list_books", {})).json.count).toBe(1);
-    expect((await call(t, "get_book_toc", { book_id: 138 })).json.count).toBe(1);
-    expect((await call(t, "get_book_page", { book_id: 138 })).json.results[0].content).toBe("सत्य एक है।");
+    expect((await call(t, "list_books", {})).json.results).toEqual([
+      { id: "MVD", title: "किताब", author_name: "लेखक", last_page: 1 },
+    ]);
+    expect((await call(t, "get_book_toc", { book_id: "MVD" })).json).toMatchObject({
+      count: 1,
+      book_id: "MVD",
+      book_title: "किताब",
+    });
+    expect((await call(t, "get_book_page", { book_id: "MVD" })).json.results[0]).toMatchObject({
+      book_id: "MVD",
+      content: "सत्य एक है।",
+    });
     expect((await call(t, "lexical_search_books", { query: "सत्य" })).json.total_matches).toBe(1);
     expect((await call(t, "lookup_paribhasha", { word: "jeevan" })).json.exact).toBe(true);
     const missing = await call(t, "get_book_page", { book_id: 138, page_no: 9 });
@@ -98,18 +112,87 @@ describe("the MCP endpoint", () => {
     expect(missing.json.error).toContain("pages 1–1");
   });
 
+  test("says which page comes next, and which there are", async () => {
+    const t = setup();
+    await loadBooks(t);
+    const front = await call(t, "get_book_page", { book_id: "MVD", page_no: -1 });
+    expect(front.json).toMatchObject({ next_page: 1, previous_page: null });
+    const body = await call(t, "get_book_page", { book_id: "MVD" });
+    expect(body.json).toMatchObject({ next_page: null, previous_page: -1 });
+    const zero = await call(t, "get_book_page", { book_id: "MVD", page_no: 0 });
+    expect(zero.json.error).toBe("किताब has pages 1–1, and front matter -1 to -1; there is no page 0.");
+  });
+
+  test("takes a book by code or number, but gives Dhee numbers", async () => {
+    const t = setup();
+    await loadBooks(t);
+    for (const book_id of ["MVD", "mvd", 138, "138"]) {
+      const { json } = await call(t, "get_book_page", { book_id, page_no: "1" });
+      expect(json.results[0].book_id).toBe("MVD");
+    }
+    for (const book_ids of ["MVD", 138, ["MVD"], [138]]) {
+      const { json } = await call(t, "lexical_search_books", { query: "सत्य", book_ids });
+      expect(json.results[0].book_id).toBe("MVD");
+    }
+    const dhee = { "X-MCP-Private": "1" };
+    const page = await call(t, "get_book_page", { book_id: 138 }, dhee);
+    expect(page.json.results[0].book_id).toBe(138);
+    expect((await call(t, "list_books", {}, dhee)).json.results[0].id).toBe(138);
+    const unknown = await call(t, "get_book_page", { book_id: "XYZ" });
+    expect(unknown.isError).toBe(true);
+    expect(unknown.json.error).toContain("MVD (किताब)");
+  });
+
+  test("refuses what it can't act on, instead of guessing", async () => {
+    const t = setup();
+    await loadBooks(t);
+    const refused = async (name: string, args: unknown) => {
+      const { body } = await post(t, "tools/call", { name, arguments: args });
+      expect(body.result.isError).toBe(true);
+      return body.result.content[0].text as string;
+    };
+    expect(await refused("semantic_search", { query: "truth", top_k: 3 })).toContain("top_k");
+    await refused("semantic_search", { query: "  " });
+    await refused("lexical_search_books", { query: "" });
+    await refused("lookup_paribhasha", { word: " " });
+    expect(await refused("semantic_search", { query: "truth", book_ids: "," })).toContain("MVD (किताब)");
+  });
+
+  test("exact search tells phrases from loose matches, and helps on nothing", async () => {
+    const t = setup();
+    await loadBooks(t);
+    await t.run(async (ctx) => {
+      const content = `${"आरंभ का पाठ। ".repeat(40)}सत्य, एक है`;
+      await ctx.db.insert("corpusPages", { bookId: 138, pageNo: 2, content });
+      await ctx.db.insert("corpusSearch", { bookId: 138, pageNo: 2, text: encodeText(content) });
+      const loose = "एक ही सत्य";
+      await ctx.db.insert("corpusPages", { bookId: 138, pageNo: 3, content: loose });
+      await ctx.db.insert("corpusSearch", { bookId: 138, pageNo: 3, text: encodeText(loose) });
+    });
+    const { json } = await call(t, "lexical_search_books", { query: "सत्य एक" });
+    expect(json).toMatchObject({ total_matches: 3, phrase_matches: 2 });
+    expect(json.results.map((r: { near?: boolean }) => r.near ?? false)).toEqual([false, false, true]);
+    // The comma between the words used to send the snippet elsewhere.
+    const second = json.results.find((r: { page_no: number }) => r.page_no === 2);
+    expect(second.snippet).toContain("सत्य, एक है");
+    const latin = await call(t, "lexical_search_books", { query: "satya" });
+    expect(latin.json.note).toContain("Devanagari");
+  });
+
   test("searches the index by meaning", async () => {
     const t = setup();
+    await loadBooks(t);
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
         Response.json({
-          data: [{ id: "a", score: 0.9, text: "सत्य।", metadata: { book_id: 138, book_title: "किताब", page_number: 1, sequence_number: 0 } }],
+          data: [{ id: "a", score: 0.9, text: "सत्य", metadata: { book_id: 138, book_title: "किताब", page_number: 1, sequence_number: 0 } }],
         }),
       ),
     );
     const { json } = await call(t, "semantic_search", { query: "truth" });
-    expect(json.results).toMatchObject([{ book_id: 138, page_no: 1 }]);
+    // Completed from the page: the index held only its first word.
+    expect(json.results).toMatchObject([{ book_id: "MVD", page_no: 1, text: "सत्य एक है।" }]);
     expect(json).not.toHaveProperty("not_searched");
   });
 
@@ -122,7 +205,7 @@ describe("the MCP endpoint", () => {
       for (const book_ids of ["abc", "999", "138,999"]) {
         const refused = await call(t, tool, { query: "सत्य", book_ids });
         expect(refused.isError).toBe(true);
-        expect(refused.json.error).toContain("138 (किताब)");
+        expect(refused.json.error).toContain("MVD (किताब)");
       }
     }
     expect(index).not.toHaveBeenCalled();
@@ -146,7 +229,7 @@ describe("the MCP endpoint", () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [] })));
     const { json } = await call(t, "semantic_search", { query: "truth", book_ids: "151" });
     expect(json.count).toBe(0);
-    expect(json.not_searched).toContain("151 (पाठमाला)");
+    expect(json.not_searched).toContain("PP1 (पाठमाला)");
     expect((await call(t, "get_book_toc", { book_id: 151 })).json.note).toContain("no table of contents");
     expect((await call(t, "get_book_toc", { book_id: 138 })).json).not.toHaveProperty("note");
   });
@@ -159,7 +242,7 @@ describe("the log", () => {
     await call(t, "lexical_search_books", { query: "सत्य" }, { "user-agent": "claude" });
     await call(t, "get_book_page", { book_id: 999 });
     expect(await logged(t)).toMatchObject([
-      { tool: "lexical_search_books", client: "claude", query: "सत्य", results: 1, top: ["138:1"], ok: true },
+      { tool: "lexical_search_books", client: "claude", query: "सत्य", results: 1, top: ["MVD:1"], ok: true },
       { tool: "get_book_page", ok: false, bookIds: "999" },
     ]);
   });
@@ -187,6 +270,15 @@ describe("the log", () => {
     expect(await logged(t)).toHaveLength(1);
     vi.useRealTimers();
   });
+});
+
+test("a GET or a DELETE is refused at once, and costs nothing", async () => {
+  const t = setup();
+  for (const method of ["GET", "DELETE"]) {
+    const response = await t.fetch("/mcp", { method, headers: { Accept: "text/event-stream" } });
+    expect(response.status).toBe(405);
+    expect(response.headers.get("Allow")).toBe("POST, OPTIONS");
+  }
 });
 
 test("past the limit it says to slow down, and then recovers", async () => {

@@ -38,14 +38,16 @@ client needs a single parser:
 Errors come back as `{"error": "..."}` with `isError` set. Results that refer to
 the books always carry `book_id` and `page_no` for citation and for
 `get_book_page`; front matter, which is numbered -1, -2, -3, is marked
-`is_front_matter`.
+`is_front_matter`. A `book_id` is a short code: `MVD` is मानव व्यवहार दर्शन,
+`SB` is समाधानात्मक भौतिकवाद. `list_books` gives them all, and
+`src/books.ts` is where they are set.
 
 The responses are consumed by LLM agents, which replay every byte on each
 subsequent turn, so the tools return no presentation markup, no repeated
 fields and no pretty-printing. `semantic_search` returns one passage per book
 page — chunks of a page are merged and pages ingested twice are collapsed — and
-passages are trimmed to whole sentences on Devanagari danda (`।`, `॥`) or Latin
-`.?!`.
+their edges are completed to whole sentences from the page's own text (a server
+without the pages at hand trims them instead).
 
 ## Self-hosting
 
@@ -113,7 +115,7 @@ pnpm run test       # build + run the unit tests
 - `src/index.ts` — stdio entry point (local/Claude Desktop)
 - `src/http.ts` — Streamable HTTP entry point (remote/connector)
 - `src/api.ts` — reads the books from Dhee's copy on Convex (`CORPUS_URL` overrides where)
-- `src/agentset.ts` — Agentset semantic search (over-fetch, then fold and select)
+- `src/agentset.ts` — Agentset semantic search (rank one wide pool, then fold and select)
 - `src/passages.ts` — merging, sentence trimming and source diversity for retrieved chunks
 - `src/paribhasha.ts` — bundled lexicon lookup (`paribhasha.json`)
 - `src/config.ts` — credentials from `process.env`, falling back to a bundled `.env`

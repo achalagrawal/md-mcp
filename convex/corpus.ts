@@ -35,6 +35,30 @@ const forErrors = (books: Doc<"corpusBooks">[]) =>
     last_page: b.lastPage,
   }));
 
+/** The number of a book's nearest page after or before one, or null. */
+async function neighbour(
+  ctx: QueryCtx,
+  bookId: number,
+  pageNo: number,
+  side: "next" | "previous",
+): Promise<number | null> {
+  const pages = ctx.db.query("corpusPages");
+  const found =
+    side === "next"
+      ? await pages
+          .withIndex("by_bookId_and_pageNo", (q) =>
+            q.eq("bookId", bookId).gt("pageNo", pageNo),
+          )
+          .first()
+      : await pages
+          .withIndex("by_bookId_and_pageNo", (q) =>
+            q.eq("bookId", bookId).lt("pageNo", pageNo),
+          )
+          .order("desc")
+          .first();
+  return found?.pageNo ?? null;
+}
+
 const frontMatter = (pageNo: number) =>
   pageNo < 0 ? { is_front_matter: true } : {};
 
@@ -50,7 +74,7 @@ export const books = internalQuery({
         id: b.bookId,
         title: b.title,
         author_name: b.author,
-        total_pages: b.totalPages,
+        last_page: b.lastPage,
       })),
     });
   },
@@ -95,6 +119,8 @@ export const toc = internalQuery({
       return JSON.stringify({
         count: results.length,
         book_id: bookId,
+        book_title: book.title,
+        last_page: book.lastPage,
         results,
       });
     }
@@ -123,29 +149,18 @@ export const page = internalQuery({
     if (!book || !found) {
       const all = await allBooks(ctx);
       if (all.length === 0) return null;
+      const first = await neighbour(ctx, bookId, -Infinity, "next");
       return JSON.stringify({
         error:
-          explainPageError(forErrors(all), bookId, pageNo) ??
+          explainPageError(forErrors(all), bookId, pageNo, first ?? undefined) ??
           `Book ${bookId} has no page ${pageNo}.`,
       });
     }
-    const next = await ctx.db
-      .query("corpusPages")
-      .withIndex("by_bookId_and_pageNo", (q) =>
-        q.eq("bookId", bookId).gt("pageNo", pageNo),
-      )
-      .first();
-    const previous = await ctx.db
-      .query("corpusPages")
-      .withIndex("by_bookId_and_pageNo", (q) =>
-        q.eq("bookId", bookId).lt("pageNo", pageNo),
-      )
-      .order("desc")
-      .first();
+    // Numbers, not flags: page -1 is followed by 1, so adding one won't do.
     return JSON.stringify({
       count: 1,
-      has_next: next !== null,
-      has_previous: previous !== null,
+      next_page: await neighbour(ctx, bookId, pageNo, "next"),
+      previous_page: await neighbour(ctx, bookId, pageNo, "previous"),
       results: [
         {
           book_id: bookId,
@@ -210,12 +225,15 @@ export const exactSearch = internalQuery({
       }
     }
 
-    const hits = [...phrase, ...near];
+    const hits = [
+      ...phrase.map((row) => ({ ...row, near: false })),
+      ...near.map((row) => ({ ...row, near: true })),
+    ];
     const current = Math.max(1, Math.floor(page ?? 1));
     const shown = hits.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE);
     const titles = new Map(all.map((b) => [b.bookId, b.title]));
     const results = await Promise.all(
-      shown.map(async ({ bookId, pageNo }) => {
+      shown.map(async ({ bookId, pageNo, near }) => {
         const found = await ctx.db
           .query("corpusPages")
           .withIndex("by_bookId_and_pageNo", (q) =>
@@ -227,6 +245,7 @@ export const exactSearch = internalQuery({
           book_title: titles.get(bookId) ?? "",
           page_no: pageNo,
           ...frontMatter(pageNo),
+          ...(near ? { near: true } : {}),
           snippet: snippetAround(found?.content ?? "", words),
         };
       }),
@@ -235,7 +254,9 @@ export const exactSearch = internalQuery({
       count: results.length,
       query,
       total_matches: hits.length,
-      // A very common word has more pages than one search may read.
+      // How many of those hold the words in a row; the rest hold them close by.
+      ...(words.length > 1 ? { phrase_matches: phrase.length } : {}),
+      // One search may read only so many pages, and common words use them up.
       ...(truncated && hits.length > 0 ? { total_is_minimum: true } : {}),
       page: current,
       total_pages: Math.max(1, Math.ceil(hits.length / PAGE_SIZE)),
@@ -243,4 +264,24 @@ export const exactSearch = internalQuery({
       results,
     });
   },
+});
+
+/** Pages' text, to complete the passages a search by meaning came back with. */
+export const pageTexts = internalQuery({
+  args: {
+    pages: v.array(v.object({ bookId: v.number(), pageNo: v.number() })),
+  },
+  returns: v.array(v.union(v.null(), v.string())),
+  handler: async (ctx, { pages }) =>
+    await Promise.all(
+      pages.map(async ({ bookId, pageNo }) => {
+        const found = await ctx.db
+          .query("corpusPages")
+          .withIndex("by_bookId_and_pageNo", (q) =>
+            q.eq("bookId", bookId).eq("pageNo", pageNo),
+          )
+          .unique();
+        return found?.content ?? null;
+      }),
+    ),
 });
